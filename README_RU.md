@@ -19,8 +19,11 @@
 </p>
 
 <p align="center">
+  <a href="https://vasin228.github.io/timeshift-nx/">
+    <img src="https://img.shields.io/badge/Web%20Installer-%D0%A1%D0%BE%D0%B1%D1%80%D0%B0%D1%82%D1%8C%20%D0%B1%D0%B8%D0%BB%D0%B4%20%D0%B2%20%D0%B1%D1%80%D0%B0%D1%83%D0%B7%D0%B5%D1%80%D0%B5-38A8FF?style=for-the-badge&logo=googlechrome&logoColor=white" height="34" alt="TimeShift NX Web Installer" />
+  </a>
   <a href="https://boosty.to/vasin228">
-    <img src="https://img.shields.io/badge/Поддержать%20проект-Boosty%20Донат-F15F2C?style=for-the-badge&logo=boosty&logoColor=white" height="32" alt="Поддержать на Boosty" />
+    <img src="https://img.shields.io/badge/Поддержать%20проект-Boosty%20Донат-F15F2C?style=for-the-badge&logo=boosty&logoColor=white" height="34" alt="Поддержать на Boosty" />
   </a>
 </p>
 
@@ -105,6 +108,8 @@
 
 ## Запуск на консоли
 
+> **Простой способ — [Веб-установщик в браузере](https://vasin228.github.io/timeshift-nx/):** откройте `https://vasin228.github.io/timeshift-nx/` в Chrome, Edge или Firefox, укажите свой `.iso` образ или папку TimeShift для Xbox 360 — браузер сам скомпилирует все шейдеры (`deko3d_glsl.bin` + `deko3d_shaders.bin`) и выдаст готовый `timeshift.zip` для распаковки в корень SD-карты.
+>
 > **Важно:** Файлы оригинальной игры защищены авторским правом и в репозиторий не входят. Нужна версия TimeShift для Xbox 360.
 
 1. Создайте на SD-карте консоли папку:

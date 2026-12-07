@@ -19,8 +19,11 @@
 </p>
 
 <p align="center">
+  <a href="https://vasin228.github.io/timeshift-nx/">
+    <img src="https://img.shields.io/badge/Web%20Installer-Build%20Your%20Switch%20Package-38A8FF?style=for-the-badge&logo=googlechrome&logoColor=white" height="34" alt="TimeShift NX Web Installer" />
+  </a>
   <a href="https://boosty.to/vasin228">
-    <img src="https://img.shields.io/badge/Support%20the%20Project-Boosty%20Donate-F15F2C?style=for-the-badge&logo=boosty&logoColor=white" height="32" alt="Support on Boosty" />
+    <img src="https://img.shields.io/badge/Support%20the%20Project-Boosty%20Donate-F15F2C?style=for-the-badge&logo=boosty&logoColor=white" height="34" alt="Support on Boosty" />
   </a>
 </p>
 
@@ -105,6 +108,8 @@ Hold **`+`** for ~0.5 seconds at any time (main menu or in-game) to open the **R
 
 ## Running on Nintendo Switch
 
+> **Easiest Way — [Web Installer](https://vasin228.github.io/timeshift-nx/):** Open `https://vasin228.github.io/timeshift-nx/` in Chrome/Edge/Firefox, select your Xbox 360 TimeShift `.iso` or extracted folder, and let your browser extract/compile all shaders (`deko3d_glsl.bin` + `deko3d_shaders.bin`) and stream a ready-to-extract `timeshift.zip` straight to your PC.
+>
 > **Important:** Original game assets are copyrighted and NOT included in this repository. You must supply your own extracted TimeShift game files (Xbox 360 version).
 
 1. Create a folder on your Switch SD card:
