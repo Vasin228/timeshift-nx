@@ -1,0 +1,343 @@
+<!doctype html>
+<html lang="en" translate="no">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="google" content="notranslate">
+  <title>TimeShift-NX Installer</title>
+  <meta name="description" content="Builds the Nintendo Switch package of TimeShift from your own Xbox 360 copy, in your browser.">
+  <link rel="icon" href="./ui/icon.jpg">
+  <style>
+    :root { color-scheme: dark; --bg: #080b10; --panel: rgba(16, 20, 28, .88); --inset: rgba(7, 10, 15, .84); --text: #eaf0f6;
+      --muted: #98a6b5; --accent: #38a8ff; --gold: #e6a23c; --good: #6bc973; --link: #66bfff; --link-hover: #9bd7ff;
+      --bad: #ef5f4f; --line: rgba(255, 255, 255, .09);
+      --gap: clamp(6px, .8vh, 14px); --pad: clamp(8px, 1.1vh, 18px); --edge: clamp(8px, 1.6vh, 28px);
+      --title: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    html { background: var(--bg); }
+    body { margin: 0; min-height: 100vh; isolation: isolate; color: var(--text); display: flex; flex-direction: column; justify-content: center;
+      font: clamp(13px, 1.385vh, 16px)/1.5 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+      background: radial-gradient(ellipse 80% 45% at 50% 105%, rgba(56, 168, 255, .20), transparent 70%),
+        radial-gradient(ellipse 60% 40% at 15% 0%, rgba(230, 162, 60, .14), transparent 70%),
+        linear-gradient(#0a0e16, #080b10 55%, #0c121a), var(--bg);
+      background-attachment: fixed; }
+    .night { position: fixed; inset: 0; z-index: -1; overflow: hidden; pointer-events: none; }
+    .night::before { content: ""; position: fixed; inset: 0; opacity: .16;
+      background: url(ui/banner.jpg) center top / cover no-repeat;
+      mask-image: linear-gradient(180deg, rgba(0, 0, 0, .8) 0%, rgba(0, 0, 0, .15) 65%, transparent 100%);
+      -webkit-mask-image: linear-gradient(180deg, rgba(0, 0, 0, .8) 0%, rgba(0, 0, 0, .15) 65%, transparent 100%); }
+    .glow { position: absolute; bottom: 0; left: 0; right: 0; height: 40vh;
+      background: radial-gradient(ellipse 35% 60% at 15% 100%, rgba(56, 168, 255, .14), transparent 70%),
+        radial-gradient(ellipse 30% 55% at 85% 100%, rgba(230, 162, 60, .12), transparent 70%);
+      animation: burn 4s ease-in-out infinite alternate; }
+    .particles { position: absolute; inset: 0; }
+    .ash, .ember { position: absolute; top: -10px; border-radius: 50%; will-change: transform; }
+    .ash { background: rgba(140, 200, 255, .45); animation: fall linear infinite; }
+    .ember { top: auto; bottom: -10px; background: #7dd3fc; box-shadow: 0 0 6px 2px rgba(56, 168, 255, .6); animation: rise linear infinite; }
+    @keyframes fall { from { transform: translate(0, 0) rotate(0); } 50% { transform: translate(var(--sway, 30px), 55vh) rotate(180deg); }
+      to { transform: translate(0, 112vh) rotate(360deg); } }
+    @keyframes rise { 0% { transform: translate(0, 0); opacity: 0; } 10% { opacity: 1; }
+      to { transform: translate(var(--sway, 30px), -70vh); opacity: 0; } }
+    @keyframes burn { from { opacity: .7; } to { opacity: 1; } }
+    @media (prefers-reduced-motion: reduce) { .night * { animation: none !important; } .particles { display: none; } }
+    section { position: relative; background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+      padding: var(--pad) calc(var(--pad) + 4px); box-shadow: 0 12px 32px rgba(0, 0, 0, .45), inset 0 1px 0 rgba(255, 255, 255, .04); }
+    section::after { content: ""; position: absolute; top: -1px; left: 18px; right: 18px; height: 2px; pointer-events: none;
+      background: linear-gradient(90deg, transparent, rgba(56, 168, 255, .75), transparent); }
+    main { width: 100%; max-width: 1040px; min-height: min(100vh, 1080px); margin: 0 auto; padding: var(--edge) 16px 2px;
+      display: flex; flex-direction: column; justify-content: space-between; gap: var(--gap); }
+    main::after { content: ""; margin-top: calc(var(--gap) * -1); }
+    @media (max-width: 600px) { main { padding-top: 64px; } }
+    h1 { font-family: var(--title); font-size: min(7vw, clamp(2rem, 5.2vh, 3.2rem)); font-weight: 800; letter-spacing: .04em; line-height: 1.1;
+      margin: 0 0 6px; text-align: center; text-transform: uppercase; }
+    h1 .word1 { background: linear-gradient(#f2f6fa, #98a6b5 55%, #d7e0e8); -webkit-background-clip: text; background-clip: text;
+      color: transparent; filter: drop-shadow(0 3px 0 rgba(0, 0, 0, .7)); }
+    h1 .word2 { color: var(--accent); text-shadow: 0 0 18px rgba(56, 168, 255, .45), 0 3px 0 rgba(0, 0, 0, .7); }
+    p.lead { color: #d6e0ea; margin: 0 auto; max-width: 940px; text-align: center; text-wrap: balance; }
+    p.lead strong { white-space: nowrap; }
+    @media (min-width: 700px) { p.lead .line { white-space: nowrap; } }
+    h2 { font-size: 1.1em; font-weight: 800; margin: 0 0 calc(var(--pad) * .6); }
+    button, label.button { display: inline-block; background: #263140; color: #fff; border: 1px solid #364559;
+      border-radius: 8px; padding: .5em 1.05em; font: inherit; font-weight: 700; line-height: 1.3; cursor: pointer;
+      margin: 4px 8px 4px 0; transition: background .12s, border-color .12s; }
+    button:not(:disabled):hover, label.button:hover { background: #314054; border-color: #4b617d; }
+    button:focus-visible, label.button:focus-within { outline: none; border-color: var(--link); }
+    button.primary:not(:disabled) { background: #1469b8; border-color: #2c8de6; }
+    button.primary:not(:disabled):hover { background: #1a7cd6; border-color: #54abff; }
+    button:disabled { background: #1c222b; border-color: #1c222b; color: #6c7a89; cursor: default; }
+    input[type=file] { position: absolute; opacity: 0; width: 1px; height: 1px; }
+    .hint { margin: calc(var(--pad) * .5) 0 0; color: var(--muted); }
+    #step1 h2 { padding-right: 8em; }
+    #step1 .help-link { position: absolute; z-index: 1; top: calc(var(--pad) * .8); right: calc(var(--pad) + 18px); }
+    #step1 .discs { margin-top: calc(var(--pad) * 1.3); }
+    .help-link { display: inline-flex; align-items: center; gap: .4em; padding: .3em .85em; border-radius: 999px;
+      background: #263140; border: 1px solid #364559; color: #fff; font-weight: 700; text-decoration: none;
+      transition: background .12s, border-color .12s; }
+    .help-link:hover { background: #314054; border-color: #4b617d; color: #fff; }
+    .help-link:focus-visible { outline: none; border-color: var(--link); }
+    .help-link svg { width: 1.15em; height: 1.15em; color: var(--accent); }
+    .help-link span { text-transform: uppercase; letter-spacing: .03em; }
+    .note .sha { display: block; margin-top: 2px; }
+    .note:has(.shas) { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 16px; align-items: center; }
+    .note .shas { font-size: .76rem; line-height: 1.15; }
+    .note:has(.shas) { padding-block: calc(var(--pad) * .3); }
+    .note .shas .sha { margin-top: 0; white-space: nowrap; }
+    @media (max-width: 1100px) { .note:has(.shas) { display: block; } .note .shas .sha { margin-top: 2px; white-space: normal; } }
+    code.hash { font-size: .85em; font-weight: 600; user-select: all; white-space: nowrap; }
+    .note code { white-space: nowrap; }
+    @media (max-width: 560px) { code.hash { white-space: normal; word-break: break-all; } }
+    .note { margin: calc(var(--pad) * .6) 0 0; padding: calc(var(--pad) * .45) calc(var(--pad) * .6); background: var(--inset);
+      border: 1px solid var(--line); border-left: 3px solid var(--accent); border-radius: 8px; }
+    .discs { display: grid; gap: calc(var(--pad) * .65); margin-top: calc(var(--pad) * .4); }
+    .disc { display: flex; align-items: center; gap: 14px; background: var(--inset); border: 1px solid var(--line);
+      border-radius: 9px; padding: calc(var(--pad) * .6) 14px; }
+    .disc.good { border-color: var(--good); }
+    .disc.bad { border-color: var(--bad); }
+    .disc .mark { flex: none; width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center; font-weight: 800;
+      background: #1f2733; color: var(--muted); }
+    .disc.good .mark { background: var(--good); color: #0b1a0e; }
+    .disc.bad .mark { background: var(--bad); color: #1a0b0b; }
+    .disc .info { flex: 1 1 auto; min-width: 0; }
+    .disc .name { font-weight: 700; }
+    .disc .state { color: var(--muted); font-size: .92rem; word-break: break-word; }
+    .disc .state code { word-break: normal; }
+    .disc .hashes { color: var(--muted); font-size: .8rem; margin-top: 2px; }
+    .disc .hashes code.hash { font-size: .95em; }
+    .disc .hashes .good { color: var(--good); font-weight: 600; }
+    .disc .hashes .bad { color: #e0b04f; }
+    .disc .hashes button.sha-make { background: none; border: 0; padding: 0; margin: 0; color: var(--link); font: inherit;
+      text-decoration: underline; cursor: pointer; }
+    @media (max-width: 900px) { .disc .hashes code.hash { white-space: normal; word-break: break-all; } }
+    .disc.good .state { color: var(--good); }
+    .disc.bad .state { color: var(--bad); }
+    .disc .actions { flex: none; display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
+    .disc .actions label.button, .disc .actions button { margin: 0; padding: .4em .9em; font-size: .95rem; }
+    @media (max-width: 700px) { .disc { flex-wrap: wrap; } .disc .info { flex-basis: calc(100% - 42px); }
+      .disc .actions { flex: 1 1 100%; min-width: 0; justify-content: flex-start; padding-left: 42px; } }
+    @media (max-width: 420px) { .disc .actions { padding-left: 0; } }
+    .choices { display: grid; grid-template-columns: 1fr auto; align-items: center; column-gap: 16px;
+      row-gap: calc(var(--pad) * .6); }
+    .choices button { margin: 0; justify-self: end; white-space: nowrap; }
+    @media (max-width: 700px) { .choices { grid-template-columns: 1fr; justify-items: start; row-gap: calc(var(--pad) * .4); }
+      .choices button { justify-self: start; } .choices button + .flow { margin-top: calc(var(--pad) * .7); } }
+    .flow { margin: 0; font-weight: 700; }
+    .work { margin-top: calc(var(--pad) * .8); }
+    .work .what { font-weight: 700; }
+    .work .bar { height: 12px; margin-top: 6px; background: #1c222b; border-radius: 6px; overflow: hidden; }
+    .work .fill { height: 100%; width: 0; background: linear-gradient(90deg, #1469b8, var(--accent), #8cd3ff); transition: width .15s linear; }
+    .work .percent { color: var(--muted); font-size: .92rem; margin-top: 4px; }
+    #log { font: 13px/1.45 ui-monospace, monospace; color: var(--muted); white-space: pre-wrap; max-height: 140px; overflow: auto;
+      margin: 8px 0 0; }
+    #log:empty { display: none; }
+    .error { color: var(--bad); }
+    ol { margin: 0; padding-left: 20px; }
+    ol li + li { margin-top: 6px; }
+    code { background: rgba(0, 0, 0, .45); border: 1px solid var(--line); padding: 1px 5px; border-radius: 4px; color: #fff;
+      font-weight: 700; word-break: break-all; }
+    a { color: var(--link); font-weight: 700; text-underline-offset: 2px; }
+    a:hover { color: var(--link-hover); }
+    .languages { display: flex; justify-content: center; flex-wrap: wrap; gap: 8px; margin: 0 0 calc(var(--gap) * 1.3); }
+    .languages button, .languages button:not(:disabled):hover { background: none; border: 0; box-shadow: none; }
+    .languages button { padding: 4px; margin: 0; border-radius: 6px; line-height: 0; opacity: .55; cursor: pointer;
+      transition: opacity .15s, transform .15s; }
+    .languages button:not(:disabled):hover { opacity: 1; transform: scale(1.1); }
+    .languages button[aria-pressed="true"] { opacity: 1; }
+    .languages button[aria-pressed="true"] svg { outline: 2px solid #fff; outline-offset: 2px; }
+    .languages button:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
+    .languages svg { display: block; width: 30px; height: 20px; border-radius: 3px; box-shadow: 0 1px 6px rgba(0, 0, 0, .6); }
+    footer { margin-top: calc(var(--gap) * -.5); }
+    .source { margin: 0 0 2px; text-align: center; font-size: 1.05em; font-weight: 800; }
+    .source a { text-decoration: none; }
+    .source a:hover, .source a:focus-visible { text-decoration: underline; text-underline-offset: 3px; }
+    .signature { margin: 2px 0 0; text-align: center; color: #d6e0ea; font-weight: 700; }
+    .legal { margin: 6px auto 0; padding: 6px 18px; text-align: center; color: #b9c5d1; font-size: clamp(11px, 1.2vh, 12.5px); line-height: 1.5;
+      text-wrap: balance; background: rgba(10, 14, 20, .82); border: 1px solid var(--line); border-radius: 10px; }
+    .page-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 12px 0 0 !important; }
+    .page-actions button { margin: 0; }
+    .page h2 { color: var(--accent); }
+    .page-text h3 { margin: 14px 0 4px; font-size: 1em; }
+    .page-text h3:first-child { margin-top: 0; }
+    .page-text p { margin: 0 0 8px; }
+    .page-text ul, .page-text ol { margin: 0 0 8px; padding-left: 20px; }
+    .page-text li { margin: 3px 0; }
+    .credits { margin: 0; padding-left: 20px; }
+    .credits li { margin: 4px 0; }
+    @media (prefers-reduced-motion: reduce) { .work .fill { transition: none; } }
+    .menu-button { position: absolute; top: 12px; left: 12px; z-index: 30; width: 44px; height: 44px; padding: 10px; margin: 0;
+      border: 1px solid var(--line); border-radius: 10px; background: var(--panel); color: var(--text); cursor: pointer;
+      backdrop-filter: blur(6px); }
+    .menu-button:not(:disabled):hover, .menu-button:focus-visible { background: var(--panel); border-color: var(--link); color: var(--link-hover); }
+    .menu-button svg, .menu-close svg { display: block; width: 100%; height: 100%; }
+    .menu-backdrop { position: fixed; inset: 0; z-index: 40; background: rgba(0, 0, 0, .6); opacity: 0;
+      transition: opacity .2s; pointer-events: none; }
+    .menu { position: fixed; top: 0; bottom: 0; left: 0; z-index: 50; width: min(300px, 86vw); overflow-y: auto;
+      padding: 14px 16px 24px; background: rgba(12, 16, 22, .97); border-right: 1px solid var(--line);
+      transform: translateX(-102%); transition: transform .22s ease; visibility: hidden; }
+    body.menu-open .menu { transform: none; visibility: visible; }
+    body.menu-open .menu-backdrop { opacity: 1; pointer-events: auto; }
+    .menu-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px;
+      font-weight: 700; font-size: 1.1rem; }
+    .menu-close { width: 36px; height: 36px; padding: 8px; margin: 0; border: 0; border-radius: 8px; background: transparent;
+      color: var(--muted); cursor: pointer; }
+    .menu-close:not(:disabled):hover, .menu-close:focus-visible { color: var(--text); background: var(--line); border: 0; }
+    .menu-group { margin: 16px 0 6px; font-size: .78rem; letter-spacing: .08em; text-transform: uppercase; color: var(--link); }
+    .menu a { display: block; padding: 8px 10px; border-radius: 8px; color: var(--text); text-decoration: none; }
+    .menu a:hover, .menu a:focus-visible { background: var(--line); color: var(--link-hover); }
+    .menu a.menu-group { padding: 0; border-radius: 0; color: var(--link); }
+    .menu a[aria-current="page"] { color: var(--link); background: rgba(56, 168, 255, .14); }
+    @media (prefers-reduced-motion: reduce) { .menu, .menu-backdrop { transition: none; } }
+  </style>
+</head>
+<body>
+<div class="night" aria-hidden="true">
+  <div class="glow"></div>
+  <div class="particles" id="particles"></div>
+</div>
+<button class="menu-button" id="menuButton" type="button" aria-controls="menu" aria-expanded="false" aria-label="Open menu"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M3 12h18M3 18h18" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" fill="none"/></svg></button>
+<div class="menu-backdrop" id="menuBackdrop"></div>
+<nav class="menu" id="menu" aria-label="Menu">
+  <div class="menu-head"><span data-i18n="menuTitle">Menu</span><button class="menu-close" id="menuClose" type="button" aria-label="Close menu"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" fill="none"/></svg></button></div>
+  <a class="menu-group" href="#step1" data-i18n="menuInstaller">Installer</a>
+  <p class="menu-group" data-i18n="menuHelp">Help</p>
+  <a href="#howto" data-i18n="navHowto">How to use</a>
+  <a href="#requirements" data-i18n="navRequirements">Requirements</a>
+  <a href="#controls" data-i18n="navControls">Controls &amp; Menu</a>
+  <a href="#faq" data-i18n="navFaq">FAQ</a>
+  <a href="#troubleshooting" data-i18n="navTrouble">Troubleshooting</a>
+  <a href="#report" data-i18n="navReport">Report a bug</a>
+  <p class="menu-group" data-i18n="menuAbout">About</p>
+  <a href="#changelog" data-i18n="navNews">Release Notes</a>
+  <a class="menu-group" href="#disclaimer" data-i18n="menuDisclaimer">Disclaimer</a>
+  <a class="menu-group" href="#credits" data-i18n="menuCredits">Credits</a>
+</nav>
+<main>
+  <header>
+    <nav class="languages" id="languages" aria-label="Language"></nav>
+    <h1 aria-label="TimeShift-NX Installer"><span class="word1" aria-hidden="true">TimeShift-NX</span>
+      <span class="word2" aria-hidden="true">Installer</span></h1>
+    <p class="lead" data-i18n-html="lead"></p>
+  </header>
+
+  <section id="step1">
+    <h2 data-i18n="step1">1. Choose your game files</h2>
+    <a class="help-link" href="#howto"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10" fill="none" stroke="currentColor" stroke-width="2"/><path d="M9.2 9.3a2.9 2.9 0 0 1 5.6 1c0 1.9-2.8 2.4-2.8 4.1" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="12" cy="17.6" r="1.2" fill="currentColor"/></svg><span data-i18n="helpButton">Help</span></a>
+    <div class="discs">
+      <div class="disc" id="game-row">
+        <div class="mark" aria-hidden="true">1</div>
+        <div class="info">
+          <div class="name" data-i18n="gameName">TimeShift · Xbox 360 disc</div>
+          <div class="state"></div>
+        </div>
+        <div class="actions">
+          <label class="button" for="iso" data-i18n="chooseIso">Disc image (.iso)</label>
+          <label class="button" for="folder" data-i18n="chooseFolder">Extracted folder</label>
+        </div>
+        <input id="iso" type="file">
+        <input id="folder" type="file" webkitdirectory>
+      </div>
+      <div class="disc" id="update-row" hidden>
+        <div class="mark" aria-hidden="true">2</div>
+        <div class="info">
+          <div class="name">Update</div>
+          <div class="state"></div>
+        </div>
+        <div class="actions">
+          <label class="button" for="update">Package</label>
+          <label class="button" for="update-folder">Folder</label>
+        </div>
+        <input id="update" type="file">
+        <input id="update-folder" type="file" webkitdirectory>
+      </div>
+    </div>
+    <p class="note" data-i18n-html="ownCopy"></p>
+  </section>
+
+  <section id="step2">
+    <h2 data-i18n="step2">2. Create the package</h2>
+    <div class="choices">
+      <p class="flow" data-i18n="step2First"></p>
+      <button id="create" class="primary" disabled data-i18n="create">Create timeshift.zip</button>
+      <p class="flow" data-i18n-html="step2Update"></p>
+      <button id="create-update" disabled data-i18n="createUpdate">Create timeshift-update.zip</button>
+    </div>
+    <p class="hint" data-i18n="step2Needs"></p>
+    <div class="work" id="work" hidden>
+      <div class="what" id="what"></div>
+      <div class="bar"><div class="fill" id="fill"></div></div>
+      <div class="percent" id="percent"></div>
+    </div>
+    <div id="log" role="log" aria-live="polite"></div>
+  </section>
+
+  <section id="step3">
+    <h2 data-i18n="step3">3. Copy to your Switch</h2>
+    <ol>
+      <li data-i18n-html="step3Extract"></li>
+      <li data-i18n-html="step3Start"></li>
+      <li data-i18n="step3Shaders"></li>
+    </ol>
+  </section>
+
+  <section id="howto" class="page" hidden>
+    <h2 data-i18n="navHowto"></h2>
+    <div class="page-text" data-i18n-html="pageHowto"></div>
+    <p class="page-actions"><button type="button" class="back-to-steps" data-i18n="backToSteps"></button></p>
+  </section>
+  <section id="requirements" class="page" hidden>
+    <h2 data-i18n="navRequirements"></h2>
+    <div class="page-text" data-i18n-html="pageRequirements"></div>
+    <p class="page-actions"><button type="button" class="back-to-steps" data-i18n="backToSteps"></button></p>
+  </section>
+  <section id="controls" class="page" hidden>
+    <h2 data-i18n="navControls"></h2>
+    <div class="page-text" data-i18n-html="pageControls"></div>
+    <p class="page-actions"><button type="button" class="back-to-steps" data-i18n="backToSteps"></button></p>
+  </section>
+  <section id="faq" class="page" hidden>
+    <h2 data-i18n="navFaq"></h2>
+    <div class="page-text" data-i18n-html="pageFaq"></div>
+    <p class="page-actions"><button type="button" class="back-to-steps" data-i18n="backToSteps"></button></p>
+  </section>
+  <section id="troubleshooting" class="page" hidden>
+    <h2 data-i18n="navTrouble"></h2>
+    <div class="page-text" data-i18n-html="pageTrouble"></div>
+    <p class="page-actions"><button type="button" class="back-to-steps" data-i18n="backToSteps"></button></p>
+  </section>
+  <section id="report" class="page" hidden>
+    <h2 data-i18n="navReport"></h2>
+    <div class="page-text" data-i18n-html="pageReport"></div>
+    <p class="page-actions"><button type="button" class="back-to-steps" data-i18n="backToSteps"></button></p>
+  </section>
+  <section id="changelog" class="page" hidden>
+    <h2 data-i18n="navNews"></h2>
+    <div class="page-text" data-i18n-html="pageNews"></div>
+    <p class="page-actions"><button type="button" class="back-to-steps" data-i18n="backToSteps"></button></p>
+  </section>
+  <section id="disclaimer" class="page" hidden>
+    <h2 data-i18n="menuDisclaimer"></h2>
+    <div class="page-text" data-i18n-html="pageDisclaimer"></div>
+    <p class="page-actions"><button type="button" class="back-to-steps" data-i18n="backToSteps"></button></p>
+  </section>
+  <section id="credits" class="page" hidden>
+    <h2 data-i18n="menuCredits"></h2>
+    <ul class="credits">
+      <li data-i18n-html="crAuthor"></li>
+      <li data-i18n-html="crWeb"></li>
+      <li data-i18n-html="crRexglue"></li>
+      <li data-i18n-html="crRenut"></li>
+      <li data-i18n-html="crDevkit"></li>
+      <li data-i18n-html="crLibs"></li>
+    </ul>
+    <p class="page-actions"><button type="button" class="back-to-steps" data-i18n="backToSteps"></button></p>
+  </section>
+
+  <footer>
+    <p class="source"><a href="https://github.com/Vasin228/timeshift-nx" target="_blank" rel="noopener" data-i18n="sourceCode">GitHub Repository (Vasin228/timeshift-nx)</a></p>
+    <p class="signature" data-i18n="signature">TimeShift NX · Vasin228</p>
+    <p class="legal" data-i18n="legal"></p>
+  </footer>
+</main>
+<script type="module" src="./app.js?v=1"></script>
+</body>
+</html>

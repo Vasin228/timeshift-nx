@@ -1,0 +1,16 @@
+{
+  "title": "TimeShift",
+  "package": "timeshift",
+  "nro": "timeshift.nro",
+  "shaders": true,
+  "lz4": [],
+  "skip": ["\\$SystemUpdate/.*"],
+  "needs": ["default\\.xex", "paks360/.*"],
+  "dlc": false,
+  "update": false,
+  "texts": {
+    "game": "Your Xbox 360 disc of TimeShift as an <code>.iso</code>, or the folder it was extracted to (with <code>default.xex</code> and <code>paks360/</code>).",
+    "settings": "Includes tuned <code>timeshift.toml</code> defaults (540p, FSR1, 60 FPS, RS gyro aim).",
+    "footer": "TimeShift is a trademark of Activision Publishing, Inc. Not affiliated with or endorsed by Saber Interactive, Vivendi, Activision, or Nintendo."
+  }
+}
