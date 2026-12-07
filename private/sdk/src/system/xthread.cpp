@@ -565,7 +565,9 @@ X_STATUS XThread::Terminate(int exit_code) {
     rex::thread::Thread::Exit(exit_code);
   } else {
     thread_->Terminate(exit_code);
+#if !REX_PLATFORM_SWITCH
     FreeStack();
+#endif
     ReleaseHandle();
   }
 

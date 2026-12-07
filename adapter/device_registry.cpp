@@ -80,6 +80,7 @@ void DeviceRegistry::Erase(const std::shared_ptr<Entry>&e){
       break;
     }
   }
+  retired_pins_.push_back(e);
   e->phase=Phase::Retired;
 }
 bool DeviceRegistry::Retire(PPCContext &context,uint8_t *base,const std::shared_ptr<Entry>&e,std::chrono::milliseconds budget){

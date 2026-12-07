@@ -223,7 +223,7 @@ class UserProfile {
 
   void set_kernel_state(KernelState* ks) { kernel_state_ = ks; }
 
-  void AddSetting(std::unique_ptr<Setting> setting);
+  bool AddSetting(std::unique_ptr<Setting> setting);
   Setting* GetSetting(uint32_t setting_id);
 
  private:
@@ -234,7 +234,7 @@ class UserProfile {
   KernelState* kernel_state_ = nullptr;
 
   void LoadSetting(UserProfile::Setting*);
-  void SaveSetting(UserProfile::Setting*);
+  bool SaveSetting(UserProfile::Setting*);
 };
 
 }  // namespace xam

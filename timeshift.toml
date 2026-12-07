@@ -6,18 +6,21 @@ vulkan_async_skip_incomplete_frames = false
 async_shader_compilation = true
 renut_vsync = false
 
-renut_resolution = "Auto"
-renut_fps_cap = "30"
+renut_resolution = "540p"
+renut_fps_cap = "60"
 renut_fxaa = true
 renut_fsr = "Med"
-renut_anisotropic_filtering = "4x"
+renut_anisotropic_filtering = "2x"
 renut_skip_shadows = false
 renut_far_plane_m = 0
 renut_skip_orig_d3d = true
 renut_deko3d_zcull = true
-renut_deko3d_depth_compression = false
+renut_deko3d_depth_compression = true
+renut_deko3d_tiled_cache = false
 renut_audio_reverb = false
 renut_fps_overlay = false
+renut_gyro_mode = "RS"
+renut_gyro_sens = "Med"
 
 sa2_renut_snapshot_deltas = true
 sa2_renut_chain_reuse = true

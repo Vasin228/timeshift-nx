@@ -190,7 +190,9 @@ u32 NtCreateFile_entry(mapped_u32 handle_out, u32 desired_access,
   }
 
   const auto creation_disp = rex::filesystem::FileDisposition((uint32_t)creation_disposition);
-  const std::string path_key = NormalizePathKey(target_path);
+  const std::string path_key =
+      NormalizePathKey((root_entry ? root_entry->absolute_path() + "\\" : std::string()) +
+                       target_path);
 
   // Fast negative lookup cache: avoid expensive Horizon OS FS IPC and SD card
   // directory scans for paths already known to not exist.
@@ -616,10 +618,10 @@ u32 NtRemoveIoCompletion_entry(u32 handle, mapped_u32 key_context, mapped_u32 ap
 
   auto port = REX_KERNEL_OBJECTS()->LookupObject<XIOCompletion>(handle);
   if (!port) {
-    status = X_STATUS_INVALID_HANDLE;
+    return X_STATUS_INVALID_HANDLE;
   }
 
-  uint64_t timeout_ticks = timeout ? static_cast<uint32_t>(*timeout)
+  uint64_t timeout_ticks = timeout ? static_cast<uint64_t>(*timeout)
                                    : static_cast<uint64_t>(std::numeric_limits<int64_t>::min());
   XIOCompletion::IONotification notification;
   if (port->WaitForNotification(timeout_ticks, &notification)) {
@@ -731,7 +733,13 @@ u32 NtQueryDirectoryFile_entry(u32 file_handle, u32 event_handle, u32 apc_routin
 }
 
 u32 NtFlushBuffersFile_entry(u32 file_handle, ppc_ptr_t<X_IO_STATUS_BLOCK> io_status_block_ptr) {
-  auto result = X_STATUS_SUCCESS;
+  X_STATUS result = X_STATUS_SUCCESS;
+  auto file = REX_KERNEL_OBJECTS()->LookupObject<XFile>(file_handle);
+  if (!file) {
+    result = X_STATUS_INVALID_HANDLE;
+  } else if (file->file()) {
+    result = file->file()->Flush();
+  }
 
   if (io_status_block_ptr) {
     io_status_block_ptr->status = result;

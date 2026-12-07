@@ -234,6 +234,7 @@ bool Deko3DZcullOn();
 // banjo_deko3d_barrier_merge / _lean (2026-10-19, GPU): fewer pipeline drains and texture cache invalidations.
 bool Deko3DBarrierMergeOn();
 bool Deko3DBarrierLeanOn();
+bool Deko3DTiledCacheOn();
 // banjo_deko3d_alpha_spec (2026-10-18): the alpha test's function in the pipeline key (constant 903).
 inline bool AlphaSpecOn() { return Latch().alpha_spec; }
 // banjo_deko3d_tess_spec / banjo_deko3d_vs_outputs (2026-10-18): constants 904 and 905 of the deko3d shaders.

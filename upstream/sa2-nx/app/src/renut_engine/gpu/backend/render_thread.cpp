@@ -577,11 +577,13 @@ bool WaitForFenceProgress(std::chrono::milliseconds timeout) {
   std::unique_lock lock(g_mutex);
   if (!g_running || g_stopping)
     return false;
-  const uint64_t seen = g_fences_done;
+  const uint64_t seen_fences = g_fences_done;
+  const uint64_t seen_frames = g_frames_done;
   WakeForWaitLocked();  // sa2-nx (sa2_renut_wake_batch)
   ++g_done_waiters;  // sa2-nx (sa2_renut_done_notify_waiters)
-  g_done_cv.wait_for(lock, timeout,
-                     [seen] { return g_fences_done != seen || !g_running || g_stopping; });
+  g_done_cv.wait_for(lock, timeout, [seen_fences, seen_frames] {
+    return g_fences_done != seen_fences || g_frames_done != seen_frames || !g_running || g_stopping;
+  });
   --g_done_waiters;
   return g_running && !g_stopping;
 }

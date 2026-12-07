@@ -14,11 +14,22 @@
 #include <rex/system/kernel_state.h>
 #include <rex/system/xtypes.h>
 
+extern "C" __attribute__((weak)) void RexSwitchOnShowAchievementsUI(uint32_t user_index);
+
 namespace rex {
 namespace kernel {
 namespace xam {
 
 using namespace rex::system;
+
+u32 XamShowAchievementsUI_entry(u32 user_index, u32 title_id) {
+  (void)title_id;
+  REXKRNL_INFO("XamShowAchievementsUI user={:08X}", uint32_t(user_index));
+  if (RexSwitchOnShowAchievementsUI) {
+    RexSwitchOnShowAchievementsUI(uint32_t(user_index));
+  }
+  return X_ERROR_SUCCESS;
+}
 
 u32 XamIsUIActive_entry() {
   return 0;
@@ -98,8 +109,8 @@ REX_EXPORT(__imp__XamShowDeviceSelectorUI, rex::kernel::xam::XamShowDeviceSelect
 REX_EXPORT(__imp__XamShowMessageBoxUI, rex::kernel::xam::XamShowMessageBoxUI_entry)
 REX_EXPORT(__imp__XamShowMessageBoxUIEx, rex::kernel::xam::XamShowMessageBoxUIEx_entry)
 REX_EXPORT(__imp__XamShowKeyboardUI, rex::kernel::xam::XamShowKeyboardUI_entry)
+REX_EXPORT(__imp__XamShowAchievementsUI, rex::kernel::xam::XamShowAchievementsUI_entry)
 
-REX_EXPORT_STUB_RETURN(__imp__XamShowAchievementsUI, 0);
 REX_EXPORT_STUB_RETURN(__imp__XamShowDirtyDiscErrorUI, 0);
 REX_EXPORT_STUB_RETURN(__imp__XamShowFriendsUI, 0);
 REX_EXPORT_STUB_RETURN(__imp__XamShowGamerCardUIForXUID, 0);

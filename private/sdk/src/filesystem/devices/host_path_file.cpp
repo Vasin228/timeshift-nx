@@ -72,4 +72,11 @@ X_STATUS HostPathFile::SetLength(size_t length) {
   }
 }
 
+X_STATUS HostPathFile::Flush() {
+  if (!file_handle_) {
+    return X_STATUS_SUCCESS;
+  }
+  return file_handle_->FlushChecked() ? X_STATUS_SUCCESS : X_STATUS_UNSUCCESSFUL;
+}
+
 }  // namespace rex::filesystem

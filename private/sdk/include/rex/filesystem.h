@@ -103,6 +103,10 @@ class FileHandle {
 
   // Flushes any pending write buffers to the underlying filesystem.
   virtual void Flush() = 0;
+  virtual bool FlushChecked() {
+    Flush();
+    return true;
+  }
 
  protected:
   explicit FileHandle(const std::filesystem::path& path) : path_(path) {}

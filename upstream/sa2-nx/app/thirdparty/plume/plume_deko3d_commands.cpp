@@ -150,6 +150,13 @@ namespace plume {
         // Whatever the GPU holds of descriptors and shader code from before is dropped.
         dkCmdBufBarrier(cmd, DkBarrier_None, DkInvalidateFlags_Descriptors | DkInvalidateFlags_Shader);
         descriptorEpoch = currentEpoch();
+        tiledCacheEnabled = false;
+        tiledCacheDirty = false;
+        if (Deko3DGetOptions().tiledCache) {
+            dkCmdBufSetTileSize(cmd, 64, 64);
+            dkCmdBufTiledCacheOp(cmd, DkTiledCacheOp_Enable);
+            tiledCacheEnabled = true;
+        }
     }
 
     // Descriptors written and shader code loaded so far, as one number (flushDescriptorInvalidate).
@@ -157,7 +164,20 @@ namespace plume {
         return device->descriptorEpoch.load(std::memory_order_acquire) ^ (device->codeEpoch.load(std::memory_order_acquire) << 40);
     }
 
+    void Deko3DCommandList::flushTiledCache() {
+        if (tiledCacheDirty) {
+            dkCmdBufTiledCacheOp(cmd, DkTiledCacheOp_Flush);
+            GetDeko3DStats().tiledCacheFlushes.fetch_add(1, std::memory_order_relaxed);
+            tiledCacheDirty = false;
+        }
+    }
+
     void Deko3DCommandList::end() {
+        flushTiledCache();
+        if (tiledCacheEnabled) {
+            dkCmdBufTiledCacheOp(cmd, DkTiledCacheOp_Disable);
+            tiledCacheEnabled = false;
+        }
         flushBarriers();
         list = dkCmdBufFinishList(cmd);
         open = false;
@@ -187,16 +207,23 @@ namespace plume {
         DkBarrier mode = DkBarrier_None;
         bool copy = (stages & RenderBarrierStage::COPY) != 0;
         for (uint32_t i = 0; i < textureBarriersCount; i++) {
+            const Deko3DTexture *tex = static_cast<const Deko3DTexture *>(textureBarriers[i].texture);
             switch (textureBarriers[i].layout) {
             case RenderTextureLayout::SHADER_READ:
             case RenderTextureLayout::DEPTH_READ:
             case RenderTextureLayout::GENERAL:
+                if (resolveCompressedDepth(tex))
+                    invalidate |= DkInvalidateFlags_Zcull;
                 invalidate |= DkInvalidateFlags_Image;
                 mode = std::max(mode, DkBarrier_Fragments);
                 break;
             case RenderTextureLayout::COPY_SOURCE:
-            case RenderTextureLayout::COPY_DEST:
             case RenderTextureLayout::RESOLVE_SOURCE:
+                if (resolveCompressedDepth(tex))
+                    invalidate |= DkInvalidateFlags_Image | DkInvalidateFlags_Zcull;
+                copy = true;
+                break;
+            case RenderTextureLayout::COPY_DEST:
             case RenderTextureLayout::RESOLVE_DEST:
                 copy = true;
                 break;
@@ -244,6 +271,7 @@ namespace plume {
             if (invalidate & DkInvalidateFlags_Image)
                 bump(st.barriersImageInvalidate);
         }
+        flushTiledCache();
         dkCmdBufBarrier(cmd, mode, invalidate);
         pendingBarrier = false;
         pendingBarrierMode = DkBarrier_None;
@@ -281,6 +309,7 @@ namespace plume {
             }
             computeSsboDirty = false;
         }
+        flushTiledCache();
         flushBarriers();
         dkCmdBufDispatchCompute(cmd, x, y, z);
     }
@@ -401,6 +430,11 @@ namespace plume {
             bindTextures();
         flushBarriers();
         dkCmdBufDraw(cmd, graphicsPipeline->primitive, vertexCount, instanceCount, startVertex, startInstance);
+        if (framebuffer && framebuffer->hasDepth && framebuffer->depthTex && framebuffer->depthTex->compressedDepth &&
+            (graphicsPipeline->depthStencil.depthWriteEnable || graphicsPipeline->stencilWriteEnable))
+            framebuffer->depthTex->depthNeedsResolve = true;
+        if (tiledCacheEnabled)
+            tiledCacheDirty = true;
         ++statDraws;
     }
 
@@ -413,6 +447,11 @@ namespace plume {
             bindTextures();
         flushBarriers();
         dkCmdBufDrawIndexed(cmd, graphicsPipeline->primitive, indexCount, instanceCount, startIndex, baseVertex, startInstance);
+        if (framebuffer && framebuffer->hasDepth && framebuffer->depthTex && framebuffer->depthTex->compressedDepth &&
+            (graphicsPipeline->depthStencil.depthWriteEnable || graphicsPipeline->stencilWriteEnable))
+            framebuffer->depthTex->depthNeedsResolve = true;
+        if (tiledCacheEnabled)
+            tiledCacheDirty = true;
         ++statDraws;
     }
 
@@ -435,6 +474,14 @@ namespace plume {
         graphicsPipeline = p;
         if (!p->valid)
             return;
+        if (Deko3DGetOptions().tiledCache) {
+            const bool wantTiled = ((p->ssboMask[0] | p->ssboMask[1] | p->ssboMask[2]) & ~(1u << AddressWindowSlot)) == 0;
+            if (wantTiled != tiledCacheEnabled) {
+                flushTiledCache();
+                dkCmdBufTiledCacheOp(cmd, wantTiled ? DkTiledCacheOp_Enable : DkTiledCacheOp_Disable);
+                tiledCacheEnabled = wantTiled;
+            }
+        }
         // banjo-nx (2026-10-19): a load and a store (a lost count is possible between two recording threads), not
         // an exclusive read-modify-write loop: the A57 has no LSE atomics.
         auto bump = [](std::atomic<uint64_t> &c) { c.store(c.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed); };
@@ -477,8 +524,16 @@ namespace plume {
             }
             if (changed(5))
                 dkCmdBufBindDepthStencilState(cmd, &p->depthStencil);
-            if (p->stencilEnabled && changed(6))
-                dkCmdBufSetStencil(cmd, DkFace_FrontAndBack, p->stencilWriteMask, p->stencilReference, p->stencilReadMask);
+            if (p->stencilEnabled && changed(6)) {
+                if (p->stencilWriteMask == p->stencilBackWriteMask &&
+                    p->stencilReference == p->stencilBackReference &&
+                    p->stencilReadMask == p->stencilBackReadMask) {
+                    dkCmdBufSetStencil(cmd, DkFace_FrontAndBack, p->stencilWriteMask, p->stencilReference, p->stencilReadMask);
+                } else {
+                    dkCmdBufSetStencil(cmd, DkFace_Front, p->stencilWriteMask, p->stencilReference, p->stencilReadMask);
+                    dkCmdBufSetStencil(cmd, DkFace_Back, p->stencilBackWriteMask, p->stencilBackReference, p->stencilBackReadMask);
+                }
+            }
             if (!p->dynamicDepthBias && changed(7))
                 dkCmdBufSetDepthBias(cmd, p->depthBias, p->depthBiasClamp, p->slopeScaledDepthBias);
             // Always, also with none: deko3d makes the attributes after the last one given constants and disables the
@@ -733,7 +788,38 @@ namespace plume {
         dkCmdBufReplayCmds(cmd, words, 2);
     }
 
+    bool Deko3DCommandList::resolveCompressedDepth(const Deko3DTexture *t) {
+        if (!t || !t->valid || !t->compressedDepth || !t->depthNeedsResolve)
+            return false;
+        flushTiledCache();
+        flushBarriers();
+        const bool alreadyBound = (framebuffer && framebuffer->hasDepth && framebuffer->depthTex == t);
+        if (!alreadyBound) {
+            const DkImageView dv = t->defaultView();
+            dkCmdBufBindRenderTargets(cmd, nullptr, 0, &dv);
+        }
+        const DkScissor all = {0, 0, 16384, 16384};
+        dkCmdBufSetScissors(cmd, 0, &all, 1);
+        dkCmdBufResolveDepthValues(cmd);
+        GetDeko3DStats().depthResolves.fetch_add(1, std::memory_order_relaxed);
+        if (!alreadyBound) {
+            if (framebuffer) {
+                const DkImageView *colors[8];
+                for (uint32_t i = 0; i < framebuffer->colorCount; i++)
+                    colors[i] = &framebuffer->colors[i];
+                dkCmdBufBindRenderTargets(cmd, colors, framebuffer->colorCount, framebuffer->hasDepth ? &framebuffer->depth : nullptr);
+                writeFramebufferSrgb(cmd, framebuffer->colorCount && framebuffer->srgb[0]);
+            } else {
+                dkCmdBufBindRenderTargets(cmd, nullptr, 0, nullptr);
+            }
+        }
+        restoreScissors();
+        t->depthNeedsResolve = false;
+        return true;
+    }
+
     void Deko3DCommandList::setFramebuffer(const RenderFramebuffer *fb) {
+        flushTiledCache();
         // Bound every time: an application can free a framebuffer and make another at the same address.
         const Deko3DFramebuffer *f = static_cast<const Deko3DFramebuffer *>(fb);
         framebuffer = f;
@@ -760,7 +846,12 @@ namespace plume {
 
     void Deko3DCommandList::setStencilReference(uint32_t reference) {
         const Deko3DGraphicsPipeline *p = graphicsPipeline;
-        dkCmdBufSetStencil(cmd, DkFace_FrontAndBack, p ? p->stencilWriteMask : 0xFF, uint8_t(reference), p ? p->stencilReadMask : 0xFF);
+        if (!p || (p->stencilWriteMask == p->stencilBackWriteMask && p->stencilReadMask == p->stencilBackReadMask)) {
+            dkCmdBufSetStencil(cmd, DkFace_FrontAndBack, p ? p->stencilWriteMask : 0xFF, uint8_t(reference), p ? p->stencilReadMask : 0xFF);
+        } else {
+            dkCmdBufSetStencil(cmd, DkFace_Front, p->stencilWriteMask, uint8_t(reference), p->stencilReadMask);
+            dkCmdBufSetStencil(cmd, DkFace_Back, p->stencilBackWriteMask, uint8_t(reference), p->stencilBackReadMask);
+        }
         boundGroups[6] = 0;  // banjo-nx (2026-10-19): unknown for the next pipeline that sets the stencil values
     }
 
@@ -774,6 +865,7 @@ namespace plume {
                  color.b, color.a, rectsCount, rectsCount ? "" : " (whole target)");
         }
 #endif
+        flushTiledCache();
         // deko3d's clears go through scissor 0 (it enables the clear's scissor flag): a rectangle is a scissor.
         if (rectsCount == 0) {
             const DkScissor all = {0, 0, 16384, 16384};
@@ -792,9 +884,12 @@ namespace plume {
             }
         }
         restoreScissors();
+        if (tiledCacheEnabled)
+            tiledCacheDirty = true;
     }
 
     void Deko3DCommandList::clearDepthStencil(bool clearDepth, bool clearStencil, float depthValue, uint32_t stencilValue, const RenderRect *rects, uint32_t rectsCount) {
+        flushTiledCache();
         if (rectsCount == 0) {
             const DkScissor all = {0, 0, 16384, 16384};
             dkCmdBufSetScissors(cmd, 0, &all, 1);
@@ -812,6 +907,11 @@ namespace plume {
             }
         }
         restoreScissors();
+        if ((clearDepth || clearStencil) && framebuffer && framebuffer->hasDepth && framebuffer->depthTex &&
+            framebuffer->depthTex->compressedDepth)
+            framebuffer->depthTex->depthNeedsResolve = true;
+        if (tiledCacheEnabled && (clearDepth || clearStencil))
+            tiledCacheDirty = true;
     }
 
     void Deko3DCommandList::copyBufferRegion(RenderBufferReference dst, RenderBufferReference src, uint64_t size) {
@@ -819,6 +919,7 @@ namespace plume {
         const Deko3DBuffer *s = static_cast<const Deko3DBuffer *>(src.ref);
         if (!d || !s || size == 0)
             return;
+        flushTiledCache();
         flushBarriers();
         GetDeko3DStats().copyBuffer.store(GetDeko3DStats().copyBuffer.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);  // banjo-nx (2026-10-19)
         dkCmdBufCopyBuffer(cmd, s->gpu + src.offset, d->gpu + dst.offset, uint32_t(size));
@@ -887,6 +988,7 @@ namespace plume {
             DkImageView v = subresourceView(t, dstLoc.subresource.mipLevel, dstLoc.subresource.arrayIndex);
             const bool layered = t->type == DkImageType_3D;
             const DkImageRect rect = {dstX, dstY, layered ? dstZ : 0, fp.width, fp.height, std::max<uint32_t>(fp.depth, 1)};
+            flushTiledCache();
             flushBarriers();
             GetDeko3DStats().copyUpload.store(GetDeko3DStats().copyUpload.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);  // banjo-nx (2026-10-19)
             dkCmdBufCopyBufferToImage(cmd, &src, &v, &rect, 0);
@@ -910,8 +1012,12 @@ namespace plume {
             else
                 rect = {0, 0, 0, fp.width, fp.height, std::max<uint32_t>(fp.depth, 1)};
             // The copy engine finishes, and its writes leave the GPU's L2, before the CPU reads them (after a fence).
+            flushTiledCache();
+            uint32_t copyInv = DkInvalidateFlags_Image;
+            if (resolveCompressedDepth(t))
+                copyInv |= DkInvalidateFlags_L2Cache;
             flushBarriers();
-            dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+            dkCmdBufBarrier(cmd, DkBarrier_Full, copyInv);
             flushBarriers();
             GetDeko3DStats().copyReadback.store(GetDeko3DStats().copyReadback.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);  // banjo-nx (2026-10-19)
             dkCmdBufCopyImageToBuffer(cmd, &v, &rect, &dst, 0);
@@ -923,6 +1029,9 @@ namespace plume {
             const Deko3DTexture *st = static_cast<const Deko3DTexture *>(srcLoc.texture);
             if (!dt || !st || !dt->valid || !st->valid)
                 return;
+            flushTiledCache();
+            if (resolveCompressedDepth(st))
+                emitBarrier(DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
             DkImageView dv = subresourceView(dt, dstLoc.subresource.mipLevel, dstLoc.subresource.arrayIndex);
             DkImageView sv = subresourceView(st, srcLoc.subresource.mipLevel, srcLoc.subresource.arrayIndex);
             DkImageRect srect;
@@ -936,6 +1045,8 @@ namespace plume {
             flushBarriers();
             GetDeko3DStats().copyImage.store(GetDeko3DStats().copyImage.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);  // banjo-nx (2026-10-19)
             dkCmdBufCopyImage(cmd, &sv, &srect, &dv, &drect, 0);
+            if (dt->compressedDepth)
+                dt->depthNeedsResolve = true;
             invalidateZcullAfterCopy(dt);
         }
     }
@@ -955,6 +1066,7 @@ namespace plume {
         const Deko3DBuffer *s = static_cast<const Deko3DBuffer *>(src);
         if (!d || !s)
             return;
+        flushTiledCache();
         flushBarriers();
         GetDeko3DStats().copyBuffer.store(GetDeko3DStats().copyBuffer.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);  // banjo-nx (2026-10-19)
         dkCmdBufCopyBuffer(cmd, s->gpu, d->gpu, uint32_t(std::min(d->desc.size, s->desc.size)));
@@ -965,6 +1077,9 @@ namespace plume {
         const Deko3DTexture *st = static_cast<const Deko3DTexture *>(src);
         if (!dt || !st || !dt->valid || !st->valid)
             return;
+        flushTiledCache();
+        if (resolveCompressedDepth(st))
+            emitBarrier(DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
         const uint32_t levels = std::min(std::max<uint32_t>(dt->desc.mipLevels, 1), std::max<uint32_t>(st->desc.mipLevels, 1));
         const uint32_t layers = std::max<uint32_t>(std::min(dt->desc.arraySize, st->desc.arraySize), 1);
         for (uint32_t m = 0; m < levels; m++) {
@@ -978,6 +1093,8 @@ namespace plume {
                 dkCmdBufCopyImage(cmd, &sv, &r, &dv, &r, 0);
             }
         }
+        if (dt->compressedDepth)
+            dt->depthNeedsResolve = true;
         invalidateZcullAfterCopy(dt);
     }
 
@@ -986,11 +1103,16 @@ namespace plume {
         const Deko3DTexture *st = static_cast<const Deko3DTexture *>(src);
         if (!dt || !st || !dt->valid || !st->valid)
             return;
+        flushTiledCache();
+        if (resolveCompressedDepth(st))
+            emitBarrier(DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
         DkImageView dv = dt->defaultView();
         DkImageView sv = st->defaultView();
         flushBarriers();
         GetDeko3DStats().copyResolve.store(GetDeko3DStats().copyResolve.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);  // banjo-nx (2026-10-19)
         dkCmdBufResolveImage(cmd, &sv, &dv);
+        if (dt->compressedDepth)
+            dt->depthNeedsResolve = true;
         invalidateZcullAfterCopy(dt);
     }
 
@@ -1007,6 +1129,9 @@ namespace plume {
             return;
         }
         // A region: the 2D engine's blit of the multisampled source (it averages the samples it covers).
+        flushTiledCache();
+        if (resolveCompressedDepth(st))
+            emitBarrier(DkBarrier_Fragments, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
         DkImageView dv = dt->defaultView();
         DkImageView sv = st->defaultView();
         const RenderRect r = srcRect ? *srcRect : RenderRect(0, 0, int32_t(st->desc.width), int32_t(st->desc.height));
@@ -1015,6 +1140,8 @@ namespace plume {
         flushBarriers();
         GetDeko3DStats().copyBlit.store(GetDeko3DStats().copyBlit.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);  // banjo-nx (2026-10-19)
         dkCmdBufBlitImage(cmd, &sv, &srect, &dv, &drect, DkBlitFlag_FilterLinear, 0);
+        if (dt->compressedDepth)
+            dt->depthNeedsResolve = true;
         invalidateZcullAfterCopy(dt);
     }
 
@@ -1028,7 +1155,7 @@ namespace plume {
         if (!pool || !pool->block || queryIndex >= pool->results.size())
             return;
         // The timestamp when the work before it has finished (bottom of the pipe), as Vulkan's.
-        flushBarriers();
+        // Do not split barrier merging or tiled cache bins around profiling timestamps.
         dkCmdBufReportCounter(cmd, DkCounter_Timestamp, dkMemBlockGetGpuAddr(pool->block) + uint64_t(queryIndex) * 16);
     }
 

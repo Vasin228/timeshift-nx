@@ -167,6 +167,7 @@ struct GammaRamp {
   std::atomic<uint64_t> version{0};
   // Render thread, under State().mutex.
   uint64_t uploaded = 0;  // the version the texels below hold
+  uint32_t upload_repeats = 0;
   float texels[256 * 4] = {};
   std::unique_ptr<plume::RenderTexture> texture;
   std::unique_ptr<plume::RenderTextureView> view;
@@ -199,12 +200,14 @@ void UpdateGammaRampLocked(VideoState &s) {
     }
     Video::SetTextureSlotLocked(g.slot, g.texture.get(), g.view.get());
   }
+  const bool changed = version != g.uploaded;
+  if (!changed && g.upload_repeats == 0)
+    return;
   if (!Video::EnsureCommandListLocked())
     return;
   UploadAllocation staging = s.uploads[s.frame].Allocate(256 * 16, 512);
   if (!staging)
     return;
-  const bool changed = version != g.uploaded;
   if (changed) {
     uint8_t words[1536];
     {
@@ -220,7 +223,10 @@ void UpdateGammaRampLocked(VideoState &s) {
       }
       g.texels[i * 4 + 3] = 1.0f;
     }
+    g.upload_repeats = 4;
   }
+  if (g.upload_repeats > 0)
+    --g.upload_repeats;
   std::memcpy(staging.cpu, g.texels, sizeof(g.texels));
   const float *texels = g.texels;
   plume::RenderCommandList *cmd = s.command_list;
@@ -533,7 +539,7 @@ bool DiagTextureImageLocked(PresentImage &out) {
 
 // Records the back-buffer pass and presents. Caller holds s.mutex.
 void PresentLocked(VideoState &s, const PresentImage *image) {
-#if defined(TIMESHIFT_RECOMP)
+#if defined(TIMESHIFT_RECOMP) && TIMESHIFT_DETAILED_TELEMETRY
   uint64_t rt_pres_wait = 0;
   struct PresentTickGuard {
     uint64_t t0;
@@ -567,12 +573,12 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
   plume::RenderCommandSemaphore *acquire = s.acquire_semaphores[s.frame].get();
   uint32_t image_index = 0;
   auto acquire_image = [&] {
-#if defined(TIMESHIFT_RECOMP)
+#if defined(TIMESHIFT_RECOMP) && TIMESHIFT_DETAILED_TELEMETRY
     const uint64_t wt0 = timeshift::telemetry::NowTicks();
 #endif
     render_thread::WaitScope wait;
     const bool ok = s.swap_chain->acquireTexture(acquire, &image_index);
-#if defined(TIMESHIFT_RECOMP)
+#if defined(TIMESHIFT_RECOMP) && TIMESHIFT_DETAILED_TELEMETRY
     const uint64_t wt1 = timeshift::telemetry::NowTicks();
     if (wt1 > wt0)
       rt_pres_wait += (wt1 - wt0);
@@ -635,12 +641,12 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
   bool presented;
   {
     // With vsync the present can hold until the display takes a frame.
-#if defined(TIMESHIFT_RECOMP)
+#if defined(TIMESHIFT_RECOMP) && TIMESHIFT_DETAILED_TELEMETRY
     const uint64_t wt0 = timeshift::telemetry::NowTicks();
 #endif
     render_thread::WaitScope wait;
     presented = s.swap_chain->present(image_index, waits, 1);
-#if defined(TIMESHIFT_RECOMP)
+#if defined(TIMESHIFT_RECOMP) && TIMESHIFT_DETAILED_TELEMETRY
     const uint64_t wt1 = timeshift::telemetry::NowTicks();
     if (wt1 > wt0)
       rt_pres_wait += (wt1 - wt0);

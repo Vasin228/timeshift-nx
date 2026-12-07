@@ -167,9 +167,16 @@ KernelState::~KernelState() {
   app_manager_.reset();
 
   // Stop the dispatch thread before touching the object table
-  if (dispatch_thread_running_) {
-    dispatch_thread_running_ = false;
-    dispatch_cond_.notify_all();
+  bool wait_dispatch = false;
+  {
+    auto global_lock = global_critical_region_.Acquire();
+    if (dispatch_thread_running_) {
+      dispatch_thread_running_ = false;
+      dispatch_cond_.notify_all();
+      wait_dispatch = static_cast<bool>(dispatch_thread_);
+    }
+  }
+  if (wait_dispatch) {
     dispatch_thread_->Wait(0, 0, 0, nullptr);
   }
 
@@ -652,14 +659,14 @@ void KernelState::SetExecutableModule(object_ref<UserModule> module) {
     dispatch_thread_running_ = true;
     dispatch_thread_ = object_ref<XHostThread>(new XHostThread(this, 128 * 1024, 0, [this]() {
       auto global_lock = global_critical_region_.AcquireDeferred();
-      while (dispatch_thread_running_) {
+      while (true) {
         global_lock.lock();
-        if (dispatch_queue_.empty()) {
+        while (dispatch_queue_.empty() && dispatch_thread_running_) {
           dispatch_cond_.wait(global_lock);
-          if (!dispatch_thread_running_) {
-            global_lock.unlock();
-            break;
-          }
+        }
+        if (!dispatch_thread_running_) {
+          global_lock.unlock();
+          break;
         }
         auto fn = std::move(dispatch_queue_.front());
         dispatch_queue_.pop_front();

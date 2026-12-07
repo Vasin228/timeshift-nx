@@ -15,7 +15,7 @@
   <img src="https://img.shields.io/badge/Renderer-deko3d%20(Tegra%20X1)-76B900?style=for-the-badge&logo=nvidia&logoColor=white" height="28" alt="deko3d" />
   <img src="https://img.shields.io/badge/Arch-AArch64%20%7C%20C%2B%2B23-00599C?style=for-the-badge&logo=cplusplus&logoColor=white" height="28" alt="AArch64 C++23" />
   <img src="https://img.shields.io/badge/License-GPL--3.0-4A5568?style=for-the-badge" height="28" alt="GPL-3.0" />
-  <img src="https://img.shields.io/badge/Stable%20Build-p295-2EA44F?style=for-the-badge" height="28" alt="Stable Build p295" />
+  <img src="https://img.shields.io/badge/Latest%20Build-p310--notel-2EA44F?style=for-the-badge" height="28" alt="Latest Build p310-notel" />
 </p>
 
 <p align="center">
@@ -28,20 +28,22 @@
 
 ---
 
-> **Project Status (Temporarily Paused):**
-> The port is roughly **95% complete**, but active development is temporarily paused after 1.5 months of continuous work — taking a break and will return to it later.
->
-> - **Current stable release:** `p295` (the `p295` build is also what is hosted on external trackers).
-> - **Upcoming build:** a newer `p305-notel` build exists, and will be published later with no ETA yet.
-> - **Bug reports:** please open a GitHub **Issue** for any bugs you find.
-
-The project has reached a working, playable state on physical Nintendo Switch hardware: it compiles into a standalone `.nro` file, runs natively via `deko3d` without emulators, plays cutscenes, operates menus, saves progress and checkpoints, loads campaign levels, and supports controls, physics, time manipulation mechanics, clean XMA2/FMOD audio, and complete campaign shaders (`15,961` translated / `16,827` `uam` variants). Gameplay runs at ~25-35+ FPS at 720p on retail hardware after CPU/GPU optimization passes.
+The project runs natively on physical Nintendo Switch hardware without emulators: it compiles into a standalone `.nro` binary via `deko3d`, plays intro and campaign cutscenes, operates menus and saves/checkpoints, loads all 24 campaign levels, and delivers complete physics, time manipulation mechanics, clean XMA2/FMOD audio, full campaign shaders (`15,961` translated / `16,827` `uam` variants), **540p/720p scaling with FidelityFX FSR 1 / CAS + FXAA**, **Right-Stick click (`RS`) gyroscope aiming**, and **native Xbox 360 achievements with PortZone export**.
 
 Please open an **Issue** for any bugs found; Pull Requests and contributions are also welcome.
 
 ---
 
-## In-Game Graphics & Level Menu (`Hold +`)
+## Key Features (`p310-notel`)
+
+- **Portable & Docked Optimization:** Default `540p` (`960x540`) internal scaling with single-pass FidelityFX CAS / FSR 1 upscaling and FXAA, cutting GPU frame time to target smooth gameplay on Switch clocks (with user-selectable `540p` / `720p` / `Auto` and `30` / `60` / `Off` FPS cap).
+- **Gyroscope Aiming (`RS` Toggle):** Built-in SixAxis gyro aim (`Off`, `RS`, `Always`) defaulting to `RS` (Right Stick click, synced with in-game Aim/Zoom). Automatically disables gyro aim when reloading (`X`), switching weapons (`Y`), or when the camera exits ADS zoom.
+- **Xbox 360 Achievements & PortZone Support:** Native unlock popup toasts, scrollable in-game **Achievements** overlay with XDBF icons (`VIEW` from the `Hold +` menu), persistent unlocks in `user/achievements/565507DA.toml`, and automatic `user/achievements/names.toml` + `icons/*.png` export on startup for [PortZone](https://github.com/JohnUzoka/portzone-nx).
+- **Memory & Stutter Fixes:** Bounded guest backing pool (`16 MiB` spare granules) preventing long-session OOM crashes, tuned `256 MiB` texture reserve eliminating mid-combat eviction/re-upload spikes, buffered async pipeline list syncing, and zero-telemetry (`notel`) builds.
+
+---
+
+## In-Game Graphics, Gyro, Achievements & Level Menu (`Hold +`)
 
 Hold **`+`** for ~0.5 seconds at any time (main menu or in-game) to open the **RENUT GRAPHICS MENU**.  
 *(A quick tap of `+` still opens the normal game pause menu.)*
@@ -51,14 +53,21 @@ Hold **`+`** for ~0.5 seconds at any time (main menu or in-game) to open the **R
 | Option | Values | Description |
 |---|---|---|
 | **FPS HUD** | `ON` / `OFF` | Shows/hides real-time FPS, min FPS, frame time, and GPU time at the top |
+| **FPS LOCK** | `30`, `60`, `OFF` | Target frame rate cap |
+| **RESOLUTION** | `Auto`, `540p`, `720p`, `360p`, `900p`, `1080p` | Internal rendering resolution (`540p` recommended for handheld) |
+| **FXAA** | `ON` / `OFF` | Fast approximate anti-aliasing |
+| **FSR 1** | `OFF`, `Low`, `Med`, `High`, `EASU` | FidelityFX sharpening / upscaling (`Med` recommended) |
 | **SHADOWS 1024** | `ON` / `OFF` | Toggles dynamic 1024x1024 shadow maps (turn `OFF` for extra FPS in heavy scenes) |
 | **DRAW DIST** | `MAX`, `200M`, `120M`, `80M`, `55M`, `40M` | Caps camera far-plane draw distance |
-| **VSYNC** | `ON` / `OFF` | Toggles vertical synchronization |
 | **ANISO FILTER** | `Game`, `2x`, `4x`, `8x` | Anisotropic texture filtering level |
 | **SKIP D3D COPY** | `ON` / `OFF` | Bypasses redundant original Xbox D3D ring-buffer writes/copies |
 | **ZCULL RST** | `ON` / `OFF` | Hardware ZCull optimization *(restart required)* |
-| **DEPTH CMP RST** | `ON` / `OFF` | Hardware depth compression *(restart required; keep `OFF` if shadow grid dashes appear)* |
+| **DEPTH CMP RST** | `ON` / `OFF` | Hardware depth compression with safe GM20B depth resolve *(restart required)* |
+| **AUDIO REVERB** | `ON` / `OFF` | Software DSP reverb (keep `OFF` for extra CPU headroom) |
+| **GYRO AIM** | `Off`, `RS`, `Always` | SixAxis gyroscope aiming (`RS` activates on Right Stick click with auto-cancel on reload/unzoom) |
+| **GYRO SENS** | `Low`, `Med`, `High`, `Ultra` | Gyroscope aiming sensitivity |
 | **LEVEL JUMP** | `OFF`, `01 CITY 1` .. `24 FINAL` | Replaces the next loaded campaign map with the selected level (via New Game / Continue / Restart) |
+| **ACHIEVEMENTS** | `VIEW` | Opens the Xbox 360 achievements viewer with icons and descriptions |
 | **SAVE CONFIG** | `APPLY` | Saves current settings to `sdmc:/switch/timeshift/timeshift.toml` |
 
 ---
@@ -86,6 +95,7 @@ Hold **`+`** for ~0.5 seconds at any time (main menu or in-game) to open the **R
    ```
 3. **Build Switch binary (`timeshift.nro`):**
    ```bash
+   TIMESHIFT_PART=310 TIMESHIFT_DEV_BUILD=0 TIMESHIFT_DETAILED_TELEMETRY=0 \
    REXGLUE_SDK_DIR=$PWD/private/sdk REXGLUE_SDK_OUT=$PWD/private/sdk/out/switch-arm64 \
      python3 tools/build_switch_app.py
    ```
@@ -104,10 +114,9 @@ Hold **`+`** for ~0.5 seconds at any time (main menu or in-game) to open the **R
 2. Copy the following files into that folder:
    - `timeshift.nro`
    - `timeshift.toml`
-   - `deko3d_glsl.bin` (if built externally from your game dump)
-   - `deko3d_shaders.bin`
+   - `deko3d_shaders.bin` (and `pipeline_list.bin` if generated)
    - `game/` folder with extracted TimeShift game data.
-3. **Launch ONLY via Title Override:**  
+3. **Launch ONLY via Title Override (or 39-bit Forwarder):**  
    Hold **R** while launching any installed retail game on your Switch to open hbmenu with full memory access.  
    *Do NOT launch via the Album (Applet Mode), or the game will crash due to out-of-memory errors!*
 
@@ -142,6 +151,6 @@ If you manage to fix any of the remaining issues or improve performance:
 
 TimeShift is a registered trademark of Saber Interactive / Sierra / Activision. This repository is an unofficial, non-commercial reverse-engineering and static recompilation research project.
 
-The source code in this repository is licensed under the **GNU General Public License v3.0** ([LICENSE](LICENSE)), with the ReXGlue SDK (`private/sdk/`) under the **BSD 3-Clause License** ([private/sdk/LICENSE](private/sdk/LICENSE)) and third-party components under their respective open-source licenses — see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the full list and links.
+The source code in this repository is licensed under the **GNU General Public License v3.0** ([LICENSE](LICENSE)), with the ReXGlue SDK (`private/sdk/`) under the **BSD 3-Clause License** ([private/sdk/LICENSE](private/sdk/LICENSE)), and third-party components under their respective open-source licenses — see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the full list and links.
 
 Original game assets (models, textures, audio, scripts), `default.xex`, statically recompiled game code (`private/app/generated/`), and precompiled game shader caches (`deko3d_shaders.bin`, `deko3d_glsl.bin`) are copyrighted by their respective owners and are **NOT** included in this repository.

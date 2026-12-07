@@ -239,7 +239,13 @@ void AudioSystem::Shutdown() {
     if (!exited) {
       REXAPU_WARN("Audio worker did not exit within {} ms; terminating",
                   kWorkerShutdownTimeout.count());
+#if REX_PLATFORM_SWITCH
+      // Peer pthread cancellation is unavailable on Switch; leave worker, drivers,
+      // and wrapped callback arguments alive rather than freeing under a live thread.
+      return;
+#else
       worker_thread_->Terminate(0);
+#endif
     }
     worker_thread_.reset();
   }

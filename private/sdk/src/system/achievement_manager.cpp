@@ -13,11 +13,16 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <fstream>
 #include <string>
 #include <utility>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 #include <fmt/format.h>
+#include <rex/filesystem.h>
 #include <rex/logging.h>
 #include <toml++/toml.hpp>
 
@@ -222,13 +227,25 @@ void AchievementManager::LoadUnlockState() {
     std::lock_guard lock(mutex_);
     save_path = unlock_save_path_;
   }
-  if (save_path.empty() || !std::filesystem::exists(save_path)) {
+  if (save_path.empty()) {
     return;
+  }
+  std::filesystem::path load_path = save_path;
+  std::error_code exists_ec;
+  if (!std::filesystem::exists(load_path, exists_ec) || exists_ec) {
+    std::filesystem::path bak_path = save_path;
+    bak_path += ".bak";
+    exists_ec.clear();
+    if (std::filesystem::exists(bak_path, exists_ec) && !exists_ec) {
+      load_path = bak_path;
+    } else {
+      return;
+    }
   }
 
   bool migrated = false;
   try {
-    auto table = toml::parse_file(save_path.string());
+    auto table = toml::parse_file(load_path.string());
     std::lock_guard lock(mutex_);
     if (const auto* unlocked = table["unlocked"].as_table()) {
       for (const auto& [key, value] : *unlocked) {
@@ -297,20 +314,71 @@ void AchievementManager::SaveUnlockState() const {
 
   std::filesystem::path temporary_path = save_path;
   temporary_path += ".tmp";
-  {
-    std::ofstream file(temporary_path, std::ios::binary);
-    if (!file) {
-      REXSYS_WARN("Achievement save: cannot write {}", temporary_path.string());
-      return;
-    }
-    file << content;
+  std::filesystem::path bak_path = save_path;
+  bak_path += ".bak";
+
+  FILE* file = rex::filesystem::OpenFile(temporary_path, "wb");
+  if (!file) {
+    REXSYS_WARN("Achievement save: cannot write {}", temporary_path.string());
+    return;
   }
 
-  std::filesystem::remove(save_path, ec);
-  ec.clear();
-  std::filesystem::rename(temporary_path, save_path, ec);
-  if (ec) {
-    REXSYS_WARN("Achievement save: rename failed: {}", ec.message());
+  bool write_ok = true;
+  if (!content.empty()) {
+    write_ok = std::fwrite(content.data(), 1, content.size(), file) == content.size() &&
+               !std::ferror(file);
+  }
+  if (write_ok && std::fflush(file) != 0) {
+    write_ok = false;
+  }
+#if !defined(_WIN32)
+  if (write_ok && ::fsync(::fileno(file)) != 0) {
+    write_ok = false;
+  }
+#endif
+  if (std::fclose(file) != 0) {
+    write_ok = false;
+  }
+  if (!write_ok) {
+    std::filesystem::remove(temporary_path, ec);
+    REXSYS_WARN("Achievement save: write/flush failed for {}", temporary_path.string());
+    return;
+  }
+
+  auto staged_size = std::filesystem::file_size(temporary_path, ec);
+  if (ec || staged_size != content.size()) {
+    std::filesystem::remove(temporary_path, ec);
+    REXSYS_WARN("Achievement save: size check failed for {}", temporary_path.string());
+    return;
+  }
+
+  std::error_code rename_ec;
+  std::filesystem::rename(temporary_path, save_path, rename_ec);
+  if (rename_ec) {
+    std::error_code exists_ec;
+    if (!std::filesystem::exists(save_path, exists_ec) || exists_ec) {
+      std::filesystem::remove(temporary_path, ec);
+      REXSYS_WARN("Achievement save: rename failed: {}", rename_ec.message());
+      return;
+    }
+    std::filesystem::remove(bak_path, ec);
+    std::error_code bak_ec;
+    std::filesystem::rename(save_path, bak_path, bak_ec);
+    if (bak_ec) {
+      std::filesystem::remove(temporary_path, ec);
+      REXSYS_WARN("Achievement save: backup rename failed: {}", bak_ec.message());
+      return;
+    }
+    std::error_code dst_ec;
+    std::filesystem::rename(temporary_path, save_path, dst_ec);
+    if (dst_ec) {
+      std::error_code restore_ec;
+      std::filesystem::rename(bak_path, save_path, restore_ec);
+      std::filesystem::remove(temporary_path, ec);
+      REXSYS_WARN("Achievement save: replace failed: {}", dst_ec.message());
+      return;
+    }
+    std::filesystem::remove(bak_path, ec);
   }
 }
 

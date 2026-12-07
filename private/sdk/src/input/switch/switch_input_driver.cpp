@@ -7,6 +7,7 @@ REXCVAR_DEFINE_BOOL(switch_nintendo_layout, true, "Input/Switch",
 
 #if defined(__SWITCH__)
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -18,16 +19,21 @@ namespace {
 inline int16_t ApplyDeadzone(int32_t x, int32_t y, int16_t* out_y) {
   // Radial deadzone with rescaling, so the first millimetre of travel is not lost
   // and the character does not drift while the stick is untouched.
-  const int32_t len_sq = x * x + y * y;
-  if (len_sq <= SwitchInputDriver::kStickDeadzone * SwitchInputDriver::kStickDeadzone) {
+  const int64_t len_sq = int64_t(x) * int64_t(x) + int64_t(y) * int64_t(y);
+  const int64_t dz_sq =
+      int64_t(SwitchInputDriver::kStickDeadzone) * int64_t(SwitchInputDriver::kStickDeadzone);
+  if (len_sq <= dz_sq) {
     *out_y = 0;
     return 0;
   }
   const float len = std::sqrt(static_cast<float>(len_sq));
-  const float scale = (len - SwitchInputDriver::kStickDeadzone) /
+  const float clamped_len = std::min(len, 32767.0f);
+  const float scale = (clamped_len - SwitchInputDriver::kStickDeadzone) /
                       (32767.0f - SwitchInputDriver::kStickDeadzone);
-  const float nx = (static_cast<float>(x) / len) * scale * 32767.0f;
-  const float ny = (static_cast<float>(y) / len) * scale * 32767.0f;
+  const float nx = std::clamp((static_cast<float>(x) / len) * scale * 32767.0f,
+                              -32768.0f, 32767.0f);
+  const float ny = std::clamp((static_cast<float>(y) / len) * scale * 32767.0f,
+                              -32768.0f, 32767.0f);
   *out_y = static_cast<int16_t>(ny);
   return static_cast<int16_t>(nx);
 }
@@ -37,7 +43,8 @@ inline int16_t ApplyDeadzone(int32_t x, int32_t y, int16_t* out_y) {
 X_STATUS SwitchInputDriver::Setup() {
   padConfigureInput(4, HidNpadStyleSet_NpadStandard);
   padInitialize(&pad_handheld_, HidNpadIdType_Handheld);
-  padInitialize(&pad_pro_, HidNpadIdType_No1, HidNpadIdType_No2);
+  padInitialize(&pad_pro_, HidNpadIdType_No1, HidNpadIdType_No2,
+                HidNpadIdType_No3, HidNpadIdType_No4);
   padUpdate(&pad_handheld_);
   padUpdate(&pad_pro_);
   std::memset(&last_gamepad_, 0, sizeof(last_gamepad_));

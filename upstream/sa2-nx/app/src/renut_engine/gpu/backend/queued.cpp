@@ -648,11 +648,11 @@ void QueueCapture(DrawCapture *capture) {
       call.up_vertices = capture->vertices.data();
     if (!capture->indices.empty())
       call.up_indices = capture->indices.data();
-#if defined(TIMESHIFT_RECOMP)
+#if defined(TIMESHIFT_RECOMP) && TIMESHIFT_DETAILED_TELEMETRY
     const uint64_t rt_dev_t0 = timeshift::telemetry::NowTicks();
 #endif
     const u8 *device = DeviceForDraw(*capture);
-#if defined(TIMESHIFT_RECOMP)
+#if defined(TIMESHIFT_RECOMP) && TIMESHIFT_DETAILED_TELEMETRY
     const uint64_t rt_dev_t1 = timeshift::telemetry::NowTicks();
     if (rt_dev_t1 > rt_dev_t0)
       timeshift::telemetry::g_ren_ticks_dev.fetch_add(rt_dev_t1 - rt_dev_t0, std::memory_order_relaxed);

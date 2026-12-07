@@ -252,7 +252,7 @@ constexpr uint32_t kSampleProbeBytes = 64;
 // read: eight spans, gathered and hashed at once. (32 spans hashed one at a
 // time were a tenth of the render thread.)
 uint64_t SampleHash(const TextureFetch &fetch, HostTexture &t) {
-#if defined(TIMESHIFT_RECOMP)
+#if defined(TIMESHIFT_RECOMP) && TIMESHIFT_DETAILED_TELEMETRY
   timeshift::telemetry::ScopedTick tex_sample_tick(timeshift::telemetry::g_tex_ticks_sample);
 #endif
   KnowGuestExtent(fetch, t);
@@ -266,28 +266,49 @@ uint64_t SampleHash(const TextureFetch &fetch, HostTexture &t) {
   std::memcpy(gathered + at, masked_desc, sizeof(masked_desc));
   at += sizeof(masked_desc);
 
-  // Directly include first 64 bytes of base_data
-  if (fetch.BasePage()) {
-    if (const auto *base_ptr = GuestPhysicalPtr<const uint8_t>(fetch.BasePage() << 12)) {
-      std::memcpy(gathered + at, base_ptr, 64);
-      at += 64;
-    }
-  }
-
-  // Directly include first 64 bytes of mip_data (if present)
-  if (fetch.MipPage()) {
-    if (const auto *mip_ptr = GuestPhysicalPtr<const uint8_t>(fetch.MipPage() << 12)) {
-      std::memcpy(gathered + at, mip_ptr, 64);
-      at += 64;
-    }
-  }
-
+  const uint8_t *base_ptr = fetch.BasePage() ? GuestPhysicalPtr<const uint8_t>(fetch.BasePage() << 12) : nullptr;
+  const uint8_t *mip_ptr = fetch.MipPage() ? GuestPhysicalPtr<const uint8_t>(fetch.MipPage() << 12) : nullptr;
+  const uint8_t *sample_ptrs[2] = {nullptr, nullptr};
+  if (base_ptr)
+    __builtin_prefetch(base_ptr, 0, 0);
+  if (mip_ptr)
+    __builtin_prefetch(mip_ptr, 0, 0);
   for (u32 i = 0; i < 2; ++i) {
     const uint32_t page = t.sample_pages[i], size = t.sample_sizes[i];
     if (!page || !size)
       continue;
     const auto *data = GuestPhysicalPtr<const uint8_t>(page << 12);
+    sample_ptrs[i] = data;
     if (!data)
+      continue;
+    const uint32_t n = std::min<uint32_t>(size, kSampleEndBytes);
+    for (uint32_t off = 0; off < n; off += 64) {
+      __builtin_prefetch(data + off, 0, 0);
+      __builtin_prefetch(data + size - n + off, 0, 0);
+    }
+    if (size > 2 * n + kSampleProbeBytes) {
+      const uint32_t span = size - 2 * n - kSampleProbeBytes;
+      for (uint32_t p = 1; p <= kSampleProbes; ++p) {
+        const uint32_t offset = n + uint32_t(uint64_t(span) * p / (kSampleProbes + 1));
+        __builtin_prefetch(data + offset, 0, 0);
+      }
+    }
+  }
+
+  // Directly include first 64 bytes of base_data and mip_data
+  if (base_ptr) {
+    std::memcpy(gathered + at, base_ptr, 64);
+    at += 64;
+  }
+  if (mip_ptr) {
+    std::memcpy(gathered + at, mip_ptr, 64);
+    at += 64;
+  }
+
+  for (u32 i = 0; i < 2; ++i) {
+    const uint8_t *data = sample_ptrs[i];
+    const uint32_t size = t.sample_sizes[i];
+    if (!data || !size)
       continue;
     const uint32_t n = std::min<uint32_t>(size, kSampleEndBytes);
     std::memcpy(gathered + at, data, n);
@@ -397,7 +418,8 @@ void ReadLevel(const TextureFormatInfo &info, const TextureFetch &fetch, const L
   const bool is_3d = fetch.Dimension() == TextureDimension::Tex3D;
   const uint32_t run = is_3d ? 1 : TiledRunBlocks(bpb_log2);
 
-  std::vector<uint8_t> row(size_t(blocks_w) * gbpb);
+  static thread_local std::vector<uint8_t> row;
+  row.resize(size_t(blocks_w) * gbpb);
   for (uint32_t z = 0; z < depth; ++z) {
     for (uint32_t y = 0; y < blocks_h; ++y) {
       const uint32_t sy = y + src.y_blocks;
@@ -444,7 +466,7 @@ std::vector<PendingFill> g_pending_fills;
 // Records the copies of every level into 't'. The guest data is read now, or
 // when the command list is submitted if 'defer_read'.
 bool Upload(HostTexture &t, const TextureFetch &fetch, bool defer_read) {
-#if defined(TIMESHIFT_RECOMP)
+#if defined(TIMESHIFT_RECOMP) && TIMESHIFT_DETAILED_TELEMETRY
   timeshift::telemetry::ScopedTick tex_upload_tick(timeshift::telemetry::g_tex_ticks_upload);
   timeshift::telemetry::g_tex_upload_cnt.fetch_add(1, std::memory_order_relaxed);
 #endif
@@ -505,7 +527,7 @@ bool Upload(HostTexture &t, const TextureFetch &fetch, bool defer_read) {
       UploadAllocation staging = s.uploads[s.frame].Allocate(uint64_t(slice_pitch) * d, 512);
       if (!staging)
         return false;
-#if defined(TIMESHIFT_RECOMP)
+#if defined(TIMESHIFT_RECOMP) && TIMESHIFT_DETAILED_TELEMETRY
       timeshift::telemetry::g_tex_upload_bytes.fetch_add(uint64_t(slice_pitch) * d, std::memory_order_relaxed);
 #endif
       auto *dst = static_cast<uint8_t *>(staging.cpu);
@@ -564,7 +586,7 @@ uint32_t ExtraLevels(RenderScale scale) {
 bool Create(HostTexture &t, const TextureFetch &fetch, bool render_target,
             plume::RenderFormat rt_format, bool swap_red_blue = false, RenderScale scale = {},
             bool host_levels = false) {
-#if defined(TIMESHIFT_RECOMP)
+#if defined(TIMESHIFT_RECOMP) && TIMESHIFT_DETAILED_TELEMETRY
   timeshift::telemetry::ScopedTick tex_create_tick(timeshift::telemetry::g_tex_ticks_create);
   timeshift::telemetry::g_tex_create_cnt.fetch_add(1, std::memory_order_relaxed);
 #endif
@@ -1210,16 +1232,6 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     } else {
       fetch = TextureFetch::FromHeader(header->Format);
 #if defined(TIMESHIFT_RECOMP)
-      const HostTexture *existing = FindHostTextureLocked(texture_va);
-      const bool device_is_gpu_target =
-          device_fetch.BasePage() != 0 &&
-          (g_resolve_targets.contains(device_fetch.BasePage()) ||
-           g_depth_words.contains(device_fetch.BasePage()));
-      const bool header_is_gpu_target =
-          (existing && existing->gpu_written) ||
-          (fetch.BasePage() != 0 &&
-           (g_resolve_targets.contains(fetch.BasePage()) ||
-            g_depth_words.contains(fetch.BasePage())));
       // Match either identical BasePage, or an in-place streaming update where BasePage was 0
       // at SetTexture time and MipPage matches.
       const bool same_pages =
@@ -1228,7 +1240,9 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
            device_fetch.BasePage() == 0);
       const bool same_shape_and_swizzle =
           fetch.IsTexture() && same_pages &&
+          ((fetch.dword[0] & 0xFFC003FFu) == (device_fetch.dword[0] & 0xFFC003FFu)) &&
           ((fetch.dword[1] & 0xFFFu) == (device_fetch.dword[1] & 0xFFFu)) &&
+          (fetch.dword[2] == device_fetch.dword[2]) &&
           ((fetch.dword[3] & 0x0007FFFFu) == (device_fetch.dword[3] & 0x0007FFFFu)) &&
           ((fetch.dword[5] & 0x600u) == (device_fetch.dword[5] & 0x600u));
       if (!same_shape_and_swizzle) {
@@ -1238,8 +1252,19 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
           return binding;
         fetch = device_fetch;
         effective_va = SyntheticTextureVa(fetch);
-      } else if (device_is_gpu_target || header_is_gpu_target) {
-        fetch = device_fetch;
+      } else if (std::memcmp(fetch.dword, device_fetch.dword, sizeof(fetch.dword)) != 0) {
+        const HostTexture *existing = FindHostTextureLocked(texture_va);
+        const bool is_gpu_target =
+            (existing && existing->gpu_written) ||
+            (device_fetch.BasePage() != 0 &&
+             (g_resolve_targets.contains(device_fetch.BasePage()) ||
+              g_depth_words.contains(device_fetch.BasePage()))) ||
+            (fetch.BasePage() != 0 &&
+             (g_resolve_targets.contains(fetch.BasePage()) ||
+              g_depth_words.contains(fetch.BasePage())));
+        if (is_gpu_target) {
+          fetch = device_fetch;
+        }
       }
 #else
       if (!fetch.IsTexture() || fetch.BasePage() != device_fetch.BasePage())

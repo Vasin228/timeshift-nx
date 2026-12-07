@@ -14,6 +14,10 @@
 #include <queue>
 #include <string>
 
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
+
 #include <fmt/format.h>
 
 #include <rex/filesystem.h>
@@ -60,7 +64,8 @@ ContentPackage::~ContentPackage() {
 }
 
 void ContentPackage::LoadPackageLicenseMask(const std::filesystem::path header_path) {
-  if (!std::filesystem::exists(header_path)) {
+  std::error_code ec;
+  if (!std::filesystem::exists(header_path, ec) || ec) {
     return;
   }
 
@@ -69,8 +74,8 @@ void ContentPackage::LoadPackageLicenseMask(const std::filesystem::path header_p
     return;
   }
 
-  auto file_size = std::filesystem::file_size(header_path);
-  if (file_size < sizeof(XCONTENT_AGGREGATE_DATA) + sizeof(license_)) {
+  auto file_size = std::filesystem::file_size(header_path, ec);
+  if (ec || file_size < sizeof(XCONTENT_AGGREGATE_DATA) + sizeof(license_)) {
     fclose(file);
     return;
   }
@@ -217,17 +222,61 @@ X_RESULT ContentManager::WriteContentHeaderFile(uint64_t xuid, XCONTENT_AGGREGAT
     }
   }
 
-  rex::filesystem::CreateEmptyFile(header_path);
+  auto tmp_path = std::filesystem::path(header_path.string() + ".tmp");
+  auto bak_path = std::filesystem::path(header_path.string() + ".bak");
 
-  auto file = rex::filesystem::OpenFile(header_path, "wb");
+  auto file = rex::filesystem::OpenFile(tmp_path, "wb");
   if (!file) {
     return X_ERROR_FILE_NOT_FOUND;
   }
-  fwrite(&data, 1, sizeof(XCONTENT_AGGREGATE_DATA), file);
-  if (license_mask != 0) {
-    fwrite(&license_mask, 1, sizeof(license_mask), file);
+  bool write_ok = fwrite(&data, 1, sizeof(XCONTENT_AGGREGATE_DATA), file) ==
+                      sizeof(XCONTENT_AGGREGATE_DATA) &&
+                  !ferror(file);
+  if (write_ok && license_mask != 0) {
+    write_ok = fwrite(&license_mask, 1, sizeof(license_mask), file) == sizeof(license_mask) &&
+               !ferror(file);
   }
-  fclose(file);
+  if (write_ok && fflush(file) != 0) {
+    write_ok = false;
+  }
+#if !defined(_WIN32)
+  if (write_ok && ::fsync(::fileno(file)) != 0) {
+    write_ok = false;
+  }
+#endif
+  if (fclose(file) != 0) {
+    write_ok = false;
+  }
+  if (!write_ok) {
+    std::filesystem::remove(tmp_path, ec);
+    return X_ERROR_ACCESS_DENIED;
+  }
+
+  std::error_code rename_ec;
+  std::filesystem::rename(tmp_path, header_path, rename_ec);
+  if (rename_ec) {
+    std::error_code exists_ec;
+    if (!std::filesystem::exists(header_path, exists_ec) || exists_ec) {
+      std::filesystem::remove(tmp_path, ec);
+      return X_ERROR_ACCESS_DENIED;
+    }
+    std::filesystem::remove(bak_path, ec);
+    std::error_code bak_ec;
+    std::filesystem::rename(header_path, bak_path, bak_ec);
+    if (bak_ec) {
+      std::filesystem::remove(tmp_path, ec);
+      return X_ERROR_ACCESS_DENIED;
+    }
+    std::error_code dst_ec;
+    std::filesystem::rename(tmp_path, header_path, dst_ec);
+    if (dst_ec) {
+      std::error_code restore_ec;
+      std::filesystem::rename(bak_path, header_path, restore_ec);
+      std::filesystem::remove(tmp_path, ec);
+      return X_ERROR_ACCESS_DENIED;
+    }
+    std::filesystem::remove(bak_path, ec);
+  }
   return X_ERROR_SUCCESS;
 }
 
@@ -346,14 +395,29 @@ X_RESULT ContentManager::GetContentThumbnail(uint64_t xuid, const XCONTENT_AGGRE
   auto global_lock = global_critical_region_.Acquire();
   auto package_path = ResolvePackagePath(xuid, data);
   auto thumb_path = package_path / kThumbnailFileName;
-  if (std::filesystem::exists(thumb_path)) {
+  std::error_code ec;
+  if (std::filesystem::exists(thumb_path, ec) && !ec) {
     auto file = rex::filesystem::OpenFile(thumb_path, "rb");
-    fseek(file, 0, SEEK_END);
-    size_t file_len = ftell(file);
-    fseek(file, 0, SEEK_SET);
+    if (!file) {
+      return X_ERROR_FILE_NOT_FOUND;
+    }
+    if (fseek(file, 0, SEEK_END) != 0) {
+      fclose(file);
+      return X_ERROR_ACCESS_DENIED;
+    }
+    long file_len_signed = ftell(file);
+    if (file_len_signed < 0 || fseek(file, 0, SEEK_SET) != 0) {
+      fclose(file);
+      return X_ERROR_ACCESS_DENIED;
+    }
+    size_t file_len = static_cast<size_t>(file_len_signed);
     buffer->resize(file_len);
-    fread(const_cast<uint8_t*>(buffer->data()), 1, buffer->size(), file);
+    size_t read_len = file_len ? fread(buffer->data(), 1, file_len, file) : 0;
     fclose(file);
+    if (read_len != file_len) {
+      buffer->clear();
+      return X_ERROR_ACCESS_DENIED;
+    }
     return X_ERROR_SUCCESS;
   } else {
     return X_ERROR_FILE_NOT_FOUND;
@@ -364,13 +428,23 @@ X_RESULT ContentManager::SetContentThumbnail(uint64_t xuid, const XCONTENT_AGGRE
                                              std::vector<uint8_t> buffer) {
   auto global_lock = global_critical_region_.Acquire();
   auto package_path = ResolvePackagePath(xuid, data);
-  std::filesystem::create_directories(package_path);
-  if (std::filesystem::exists(package_path)) {
+  std::error_code ec;
+  std::filesystem::create_directories(package_path, ec);
+  if (!ec && std::filesystem::exists(package_path, ec) && !ec) {
     auto thumb_path = package_path / kThumbnailFileName;
     auto file = rex::filesystem::OpenFile(thumb_path, "wb");
-    fwrite(buffer.data(), 1, buffer.size(), file);
-    fclose(file);
-    return X_ERROR_SUCCESS;
+    if (!file) {
+      return X_ERROR_ACCESS_DENIED;
+    }
+    bool ok = buffer.empty() ||
+              (fwrite(buffer.data(), 1, buffer.size(), file) == buffer.size() && !ferror(file));
+    if (ok && fflush(file) != 0) {
+      ok = false;
+    }
+    if (fclose(file) != 0) {
+      ok = false;
+    }
+    return ok ? X_ERROR_SUCCESS : X_ERROR_ACCESS_DENIED;
   } else {
     return X_ERROR_FILE_NOT_FOUND;
   }
@@ -518,7 +592,10 @@ void ContentManager::CloseOpenedFilesFromContent(const std::string_view root_nam
       kernel_state_->object_table()->GetObjectsByType<XFile>(XObject::Type::File);
 
   std::string resolved_path = "";
-  kernel_state_->file_system()->FindSymbolicLink(std::string(root_name) + ':', resolved_path);
+  if (!kernel_state_->file_system()->FindSymbolicLink(std::string(root_name) + ':', resolved_path) ||
+      resolved_path.empty()) {
+    return;
+  }
 
   for (const object_ref<XFile>& file : all_files_handles) {
     std::string file_path = file->entry()->absolute_path();

@@ -9,10 +9,17 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <cstdio>
+#include <filesystem>
 #include <sstream>
+
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 #include <fmt/format.h>
 
+#include <rex/filesystem.h>
 #include <rex/logging.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/xam/user_profile.h>
@@ -93,13 +100,15 @@ UserProfile::UserProfile() {
   AddSetting(std::make_unique<BinarySetting>(0x63E83FFD));
 }
 
-void UserProfile::AddSetting(std::unique_ptr<Setting> setting) {
+bool UserProfile::AddSetting(std::unique_ptr<Setting> setting) {
+  if (setting->is_set && setting->is_title_specific()) {
+    if (!SaveSetting(setting.get())) {
+      return false;
+    }
+  }
+
   Setting* previous_setting = setting.get();
   std::swap(settings_[setting->setting_id], previous_setting);
-
-  if (setting->is_set && setting->is_title_specific()) {
-    SaveSetting(setting.get());
-  }
 
   if (previous_setting) {
     // replace: swap out the old setting from the owning list
@@ -113,6 +122,7 @@ void UserProfile::AddSetting(std::unique_ptr<Setting> setting) {
     // new setting: add to the owning list
     setting_list_.push_back(std::move(setting));
   }
+  return true;
 }
 
 UserProfile::Setting* UserProfile::GetSetting(uint32_t setting_id) {
@@ -133,20 +143,36 @@ UserProfile::Setting* UserProfile::GetSetting(uint32_t setting_id) {
 
 void UserProfile::LoadSetting(UserProfile::Setting* setting) {
   if (setting->is_title_specific()) {
+    if (!kernel_state_ || !kernel_state_->content_manager()) {
+      return;
+    }
     auto content_dir = kernel_state_->content_manager()->ResolveGameUserContentPath();
     auto setting_id = fmt::format("{:08X}", setting->setting_id);
     auto file_path = content_dir / setting_id;
+    auto bak_path = content_dir / (setting_id + ".bak");
     auto file = rex::filesystem::OpenFile(file_path, "rb");
+    if (!file) {
+      std::error_code ec;
+      if (std::filesystem::exists(bak_path, ec) && !ec) {
+        file = rex::filesystem::OpenFile(bak_path, "rb");
+      }
+    }
     if (file) {
-      fseek(file, 0, SEEK_END);
-      uint32_t input_file_size = static_cast<uint32_t>(ftell(file));
-      fseek(file, 0, SEEK_SET);
-
-      std::vector<uint8_t> serialized_data(input_file_size);
-      fread(serialized_data.data(), 1, serialized_data.size(), file);
+      if (fseek(file, 0, SEEK_END) == 0) {
+        long raw_size = ftell(file);
+        if (raw_size >= 0 && fseek(file, 0, SEEK_SET) == 0) {
+          std::vector<uint8_t> serialized_data(static_cast<size_t>(raw_size));
+          if (raw_size == 0 ||
+              fread(serialized_data.data(), 1, serialized_data.size(), file) ==
+                  serialized_data.size()) {
+            fclose(file);
+            setting->Deserialize(serialized_data);
+            setting->loaded_title_id = kernel_state_->title_id();
+            return;
+          }
+        }
+      }
       fclose(file);
-      setting->Deserialize(serialized_data);
-      setting->loaded_title_id = kernel_state_->title_id();
     }
   } else {
     // Unsupported for now.  Other settings aren't per-game and need to be
@@ -155,24 +181,89 @@ void UserProfile::LoadSetting(UserProfile::Setting* setting) {
   }
 }
 
-void UserProfile::SaveSetting(UserProfile::Setting* setting) {
-  if (setting->is_title_specific()) {
-    auto serialized_setting = setting->Serialize();
-    auto content_dir = kernel_state_->content_manager()->ResolveGameUserContentPath();
-    std::error_code ec;
-    std::filesystem::create_directories(content_dir, ec);
-    auto setting_id = fmt::format("{:08X}", setting->setting_id);
-    auto file_path = content_dir / setting_id;
-    auto file = rex::filesystem::OpenFile(file_path, "wb");
-    if (file) {
-      fwrite(serialized_setting.data(), 1, serialized_setting.size(), file);
-      fclose(file);
-    }
-  } else {
+bool UserProfile::SaveSetting(UserProfile::Setting* setting) {
+  if (!setting->is_title_specific()) {
     // Unsupported for now.  Other settings aren't per-game and need to be
     // stored some other way.
     REXSYS_WARN("Attempting to save unsupported profile setting to disk");
+    return false;
   }
+  if (!kernel_state_ || !kernel_state_->content_manager()) {
+    return false;
+  }
+
+  auto serialized_setting = setting->Serialize();
+  auto content_dir = kernel_state_->content_manager()->ResolveGameUserContentPath();
+  std::error_code ec;
+  std::filesystem::create_directories(content_dir, ec);
+  if (ec) {
+    return false;
+  }
+
+  auto setting_id = fmt::format("{:08X}", setting->setting_id);
+  auto file_path = content_dir / setting_id;
+  auto tmp_path = content_dir / (setting_id + ".tmp");
+  auto bak_path = content_dir / (setting_id + ".bak");
+
+  auto file = rex::filesystem::OpenFile(tmp_path, "wb");
+  if (!file) {
+    return false;
+  }
+
+  bool write_ok = true;
+  if (!serialized_setting.empty()) {
+    write_ok = std::fwrite(serialized_setting.data(), 1, serialized_setting.size(), file) ==
+                   serialized_setting.size() &&
+               !std::ferror(file);
+  }
+  if (write_ok && std::fflush(file) != 0) {
+    write_ok = false;
+  }
+#if !defined(_WIN32)
+  if (write_ok && ::fsync(::fileno(file)) != 0) {
+    write_ok = false;
+  }
+#endif
+  if (std::fclose(file) != 0) {
+    write_ok = false;
+  }
+  if (!write_ok) {
+    std::filesystem::remove(tmp_path, ec);
+    return false;
+  }
+
+  auto staged_size = std::filesystem::file_size(tmp_path, ec);
+  if (ec || staged_size != serialized_setting.size()) {
+    std::filesystem::remove(tmp_path, ec);
+    return false;
+  }
+
+  std::error_code rename_ec;
+  std::filesystem::rename(tmp_path, file_path, rename_ec);
+  if (rename_ec) {
+    std::error_code exists_ec;
+    if (!std::filesystem::exists(file_path, exists_ec) || exists_ec) {
+      std::filesystem::remove(tmp_path, ec);
+      return false;
+    }
+    std::filesystem::remove(bak_path, ec);
+    std::error_code bak_ec;
+    std::filesystem::rename(file_path, bak_path, bak_ec);
+    if (bak_ec) {
+      std::filesystem::remove(tmp_path, ec);
+      return false;
+    }
+    std::error_code dst_ec;
+    std::filesystem::rename(tmp_path, file_path, dst_ec);
+    if (dst_ec) {
+      std::error_code restore_ec;
+      std::filesystem::rename(bak_path, file_path, restore_ec);
+      std::filesystem::remove(tmp_path, ec);
+      return false;
+    }
+    std::filesystem::remove(bak_path, ec);
+  }
+  return true;
 }
 
 }  // namespace xam

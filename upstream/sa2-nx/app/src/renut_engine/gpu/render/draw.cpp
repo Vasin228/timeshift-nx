@@ -21,6 +21,9 @@
 #include <unordered_set>
 #include <cstdlib>
 #include <vector>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #include <plume_render_interface.h>
 
@@ -1212,6 +1215,7 @@ struct Targets {
 // FillTextures binds (a destination is not sampled from the image of a target of its own draw), and what is done
 // before a depth target is bound again.
 const Targets *g_handover_targets = nullptr;
+bool g_handover_depth_read_only = false;
 void DepthHandOverBeforeBindLocked(HostSurface *surface, const plume::RenderRect *clear_rect, u32 clear_flags);
 
 // A rect in guest pixels as host pixels of targets 'scale' times the size.
@@ -1304,8 +1308,8 @@ uint32_t ShaderProfileLabel(const Targets &t, const ShaderRecord *ps, const Pipe
   return label;
 }
 
-bool BindTargets(const Targets &t) {
-  if (t.depth && t.depth->handed)
+bool BindTargets(const Targets &t, bool depth_read_only = false) {
+  if (t.depth && t.depth->handed && !depth_read_only)
     DepthHandOverBeforeBindLocked(t.depth, nullptr, 0);  // banjo-nx (2026-10-19, banjo_deko3d_depth_handover)
   for (uint32_t i = 0; i < t.color_count; ++i) {  // sa2-nx (2026-10-28, sa2_renut_colour_handover)
     if (t.colors[i] && t.colors[i]->handed)
@@ -1317,8 +1321,14 @@ bool BindTargets(const Targets &t) {
     gpu_profile::Mark(State(), TargetsProfileLabel(t));
   for (uint32_t i = 0; i < t.color_count; ++i)
     TransitionSurfaceLocked(t.colors[i], plume::RenderTextureLayout::COLOR_WRITE);
-  if (t.depth)
-    TransitionSurfaceLocked(t.depth, plume::RenderTextureLayout::DEPTH_WRITE);
+  if (t.depth) {
+    if (depth_read_only) {
+      if (t.depth->layout != plume::RenderTextureLayout::SHADER_READ)
+        TransitionSurfaceLocked(t.depth, plume::RenderTextureLayout::DEPTH_READ);
+    } else {
+      TransitionSurfaceLocked(t.depth, plume::RenderTextureLayout::DEPTH_WRITE);
+    }
+  }
   // sa2-nx (2026-10-20, sa2_renut_chain_reuse): the last bind's framebuffer again for the same surfaces while no target
   // was built, retired or rebound (their generations with it) and no framebuffer retired: GetFramebufferLocked would
   // find that one.
@@ -1923,8 +1933,26 @@ void PushFloatConstants(plume::RenderCommandList *cmd, const FloatConstants &con
     for (u32 k = 0; k < count; ++k) {
       const u32 group = first + k;
       const u8 *guest = constants.Register(group * 4);
-      std::memcpy(last.bytes + group * kConstantGroupBytes, guest, kConstantGroupBytes);
-      std::memcpy(lanes + k * (kConstantGroupBytes / 4), guest, kConstantGroupBytes);
+      u8 *cached = last.bytes + group * kConstantGroupBytes;
+      u8 *dst_lanes = reinterpret_cast<u8 *>(lanes + k * (kConstantGroupBytes / 4));
+#if defined(__aarch64__)
+      static_assert(kConstantGroupBytes == 64);
+      const uint8x16_t v0 = vld1q_u8(guest + 0);
+      const uint8x16_t v1 = vld1q_u8(guest + 16);
+      const uint8x16_t v2 = vld1q_u8(guest + 32);
+      const uint8x16_t v3 = vld1q_u8(guest + 48);
+      vst1q_u8(cached + 0, v0);
+      vst1q_u8(cached + 16, v1);
+      vst1q_u8(cached + 32, v2);
+      vst1q_u8(cached + 48, v3);
+      vst1q_u8(dst_lanes + 0, vrev32q_u8(v0));
+      vst1q_u8(dst_lanes + 16, vrev32q_u8(v1));
+      vst1q_u8(dst_lanes + 32, vrev32q_u8(v2));
+      vst1q_u8(dst_lanes + 48, vrev32q_u8(v3));
+#else
+      std::memcpy(cached, guest, kConstantGroupBytes);
+      std::memcpy(dst_lanes, guest, kConstantGroupBytes);
+#endif
       last.valid[group / 8] |= 0xFu << (group % 8 * 4);
       const u32 lits = (last.literal_regs[group / 8] >> (group % 8 * 4)) & 0xFu;
       if (lits) {
@@ -1933,8 +1961,10 @@ void PushFloatConstants(plume::RenderCommandList *cmd, const FloatConstants &con
       }
       remaining &= ~(uint64_t(1) << (63 - group));
     }
+#if !defined(__aarch64__)
     for (u32 k = 0; k < count * (kConstantGroupBytes / 4); ++k)
       lanes[k] = std::byteswap(lanes[k]);
+#endif
     plume::Deko3DPushUniform(cmd, ubo, kFloatConstantsUboBytes, first * kConstantGroupBytes, lanes,
                              count * kConstantGroupBytes);
     pushed_bytes += count * kConstantGroupBytes;
@@ -2097,10 +2127,10 @@ TextureSlotMemo g_texture_slot_memo[kTextureMemoEntries];
 // memo entry's on a hit, the bind's otherwise) and 'all_memo' whether every bound slot went through the memo (a
 // texture header to key it), for the chain's reuse of the next draw.
 // Checks whether a render target set contains a handed-over surface as depth or colour.
-inline bool TargetsHaveSurface(const Targets *t, const HostSurface *s) {
+inline bool TargetsHaveSurface(const Targets *t, const HostSurface *s, bool depth_read_only = false) {
   if (!t || !s)
     return false;
-  if (t->depth == s)
+  if (t->depth == s && !depth_read_only)
     return true;
   for (uint32_t i = 0; i < t->color_count; ++i) {
     if (t->colors[i] == s)
@@ -2157,8 +2187,8 @@ void FillTextures(const GuestDevice &device, u32 fetch_mask, SharedConstants &sc
         (!m.fx.depth_source || m.depth_epoch == g_depth_epoch) &&
         std::memcmp(m.device, fetch.dword, sizeof(m.device)) == 0 &&
         (!header || std::memcmp(m.header, &header->Format, sizeof(m.header)) == 0) &&
-        !TargetsHaveSurface(g_handover_targets, m.fx.handover_surface)) {
-#if defined(TIMESHIFT_RECOMP)
+        !TargetsHaveSurface(g_handover_targets, m.fx.handover_surface, g_handover_depth_read_only)) {
+#if defined(TIMESHIFT_RECOMP) && TIMESHIFT_DETAILED_TELEMETRY
       timeshift::telemetry::g_tex_memo_hits.fetch_add(1, std::memory_order_relaxed);
 #endif
       for (HostTexture *t : m.fx.transition)
@@ -2180,7 +2210,7 @@ void FillTextures(const GuestDevice &device, u32 fetch_mask, SharedConstants &sc
       continue;
     }
     BindEffects fx;
-#if defined(TIMESHIFT_RECOMP)
+#if defined(TIMESHIFT_RECOMP) && TIMESHIFT_DETAILED_TELEMETRY
     timeshift::telemetry::g_tex_bind_calls.fetch_add(1, std::memory_order_relaxed);
 #endif
     const TextureBinding binding = BindTextureLocked(texture_va, fetch, &fx);
@@ -2210,7 +2240,9 @@ void FillTextures(const GuestDevice &device, u32 fetch_mask, SharedConstants &sc
           header_fetch.IsTexture() &&
           ((header_fetch.BasePage() == fetch.BasePage() && header_fetch.BasePage() != 0) ||
            (header_fetch.MipPage() != 0 && header_fetch.MipPage() == fetch.MipPage() && fetch.BasePage() == 0)) &&
+          ((header_fetch.dword[0] & 0xFFC003FFu) == (fetch.dword[0] & 0xFFC003FFu)) &&
           ((header_fetch.dword[1] & 0xFFFu) == (fetch.dword[1] & 0xFFFu)) &&
+          (header_fetch.dword[2] == fetch.dword[2]) &&
           ((header_fetch.dword[3] & 0x0007FFFFu) == (fetch.dword[3] & 0x0007FFFFu)) &&
           ((header_fetch.dword[5] & 0x600u) == (fetch.dword[5] & 0x600u));
       if (header_matches_fetch) {
@@ -2270,9 +2302,26 @@ bool ReadIndices(const u8 *src, u32 count, bool is32, u32 endian) {
     SwapEndian(endian, src, g_indices.data(), size_t(count) * 4);
   } else {
     const bool swap = endian == 1 || endian == 2;
-    for (u32 i = 0; i < count; ++i) {
+    u32 i = 0;
+#if defined(__aarch64__)
+    uint32_t *dst = g_indices.data();
+    if (swap) {
+      for (; i + 8 <= count; i += 8) {
+        const uint16x8_t v = vreinterpretq_u16_u8(vrev16q_u8(vld1q_u8(src + size_t(i) * 2)));
+        vst1q_u32(dst + i, vmovl_u16(vget_low_u16(v)));
+        vst1q_u32(dst + i + 4, vmovl_high_u16(v));
+      }
+    } else {
+      for (; i + 8 <= count; i += 8) {
+        const uint16x8_t v = vreinterpretq_u16_u8(vld1q_u8(src + size_t(i) * 2));
+        vst1q_u32(dst + i, vmovl_u16(vget_low_u16(v)));
+        vst1q_u32(dst + i + 4, vmovl_high_u16(v));
+      }
+    }
+#endif
+    for (; i < count; ++i) {
       uint16_t v;
-      std::memcpy(&v, src + i * 2, 2);
+      std::memcpy(&v, src + size_t(i) * 2, 2);
       g_indices[i] = swap ? uint16_t((v >> 8) | (v << 8)) : v;
     }
   }
@@ -3170,6 +3219,23 @@ UploadAllocation UploadVertexFetchData(const GuestDevice &device, const DrawCall
 }
 
 // ---------------------------------------------------------------------------
+
+// Per-face check matching RB_DEPTHCONTROL and StencilRefMask / StencilRefMaskBF.
+inline bool HasStencilWrites(u32 dc, u32 front_srm, u32 back_srm) {
+  if ((dc & 1u) == 0u)
+    return false;
+  const bool front_ops = ((dc >> 11) & 0x1FFu) != 0u;
+  const u32 front_wmask = (front_srm >> 16) & 0xFFu;
+  if (front_ops && front_wmask != 0u)
+    return true;
+  if (dc & 0x80u) {
+    const bool back_ops = ((dc >> 23) & 0x1FFu) != 0u;
+    const u32 back_wmask = (back_srm >> 16) & 0xFFu;
+    if (back_ops && back_wmask != 0u)
+      return true;
+  }
+  return false;
+}
 
 // banjo-nx (banjo_gpu_bool_spec): the bools a shader's SPIR-V specialises, read once.
 const u32 *BoolSpecMask(const ShaderRecord *r) {
@@ -4478,7 +4544,19 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
 #endif
   const u32 texture_mask =
       (vs->entry ? vs->entry->textureFetchMask : 0) | (ps && ps->entry ? ps->entry->textureFetchMask : 0);
+  bool depth_read_only = false;
+#if defined(PLUME_DEKO3D)
+  if (targets.depth) {
+    const u32 pre_dc = u32(device.dev().m_ControlPacket.DepthControl);
+    const u32 pre_srm = u32(device.dev().m_ValuesPacket.StencilRefMask) & 0xFFFFFFu;
+    const u32 pre_srm_bf = u32(device.dev().m_ValuesPacket.StencilRefMaskBF) & 0xFFFFFFu;
+    const bool pre_depth_writes =
+        ((pre_dc & 2u) && (pre_dc & 4u)) || HasStencilWrites(pre_dc, pre_srm, pre_srm_bf);
+    depth_read_only = !pre_depth_writes;
+  }
+#endif
   g_handover_targets = &targets;  // banjo-nx (2026-10-19, banjo_deko3d_depth_handover)
+  g_handover_depth_read_only = depth_read_only;
   // sa2-nx (2026-10-20, sa2_renut_chain_reuse): the previous chain draw's texture and sampler words when FillTextures'
   // memo would answer every bound slot as it did then: the device's fetch constants and texture words unchanged
   // (bytes 1152-1775, 12920-13023), the same slots, frame, texture and depth epochs and depth target, and each bound
@@ -4578,6 +4656,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   if (textures_reused && targets_reuse_on)
     treuse.seq = chain.seq;
   g_handover_targets = nullptr;
+  g_handover_depth_read_only = false;
 #if defined(TIMESHIFT_RECOMP)
   ren_tex.Stop();
 #endif
@@ -4893,9 +4972,8 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     const u32 dc = key.depth_control;
     const bool depth = key.depth_format != plume::RenderFormat::UNKNOWN;
     const bool depth_writes = depth && (dc & 2) && (dc & 4);
-    const u32 stencil_write_mask = (key.stencil_ref_mask >> 16) & 0xFF;
-    const bool stencil_ops = ((dc >> 11) & 0x1FF) != 0 || ((dc >> 20) & 0x1FF) != 0;
-    const bool stencil_writes = depth && (dc & 1) && stencil_write_mask && stencil_ops;
+    const bool stencil_writes =
+        depth && HasStencilWrites(dc, key.stencil_ref_mask, key.stencil_ref_mask_bf);
     bool partial = false;
     for (u32 i = 0; i < key.color_count; ++i) {
       const u32 m = (key.color_mask >> (4 * i)) & 0xF;
@@ -4935,7 +5013,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   }
   if (reuse_on)
     preuse = {hint.seq, PipelineLookupsLocked(), prebuild_epoch, pipeline};
-  if (!pipeline || !BindTargets(targets))
+  if (!pipeline || !BindTargets(targets, depth_read_only))
     return false;
   plume::RenderCommandList *cmd = s.command_list;
   SetViewport(cmd, viewport.viewport, viewport.scissor, targets.color_count);
@@ -5069,7 +5147,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   if (targets.depth) {
     const u32 dc = key.depth_control;
     const bool depth_writes = (dc & 2) && (dc & 4);
-    const bool stencil_writes = (dc & 1) && ((key.stencil_ref_mask >> 16) & 0xFF) != 0;
+    const bool stencil_writes = HasStencilWrites(dc, key.stencil_ref_mask, key.stencil_ref_mask_bf);
     if (depth_writes || stencil_writes)
       ++targets.depth->writes;
     if (dc & 1)
@@ -5831,7 +5909,7 @@ uint32_t DepthHandOverSlotLocked(HostTexture &d, const plume::RenderComponentMap
       return UINT32_MAX;
     }
     // Not the image of a target of the draw: its resolve is drawn after all.
-    if (g_handover_targets && g_handover_targets->depth == source) {
+    if (g_handover_targets && g_handover_targets->depth == source && !g_handover_depth_read_only) {
       MaterialiseLocked(d, false);
       return UINT32_MAX;
     }
@@ -6075,17 +6153,38 @@ bool ColourHandOverResolveLocked(HostSurface *s, HostTexture *d, const ClearRect
   return true;
 }
 
+template <size_t N = 32>
+struct SmallTextureList {
+  HostTexture *inline_buf[N];
+  uint32_t inline_count = 0;
+  std::vector<HostTexture *> overflow;
+  void push_back(HostTexture *t) {
+    if (overflow.empty() && inline_count < N) {
+      inline_buf[inline_count++] = t;
+      return;
+    }
+    if (overflow.empty())
+      overflow.assign(inline_buf, inline_buf + inline_count);
+    overflow.push_back(t);
+  }
+  HostTexture *const *begin() const { return overflow.empty() ? inline_buf : overflow.data(); }
+  HostTexture *const *end() const {
+    return overflow.empty() ? inline_buf + inline_count : overflow.data() + overflow.size();
+  }
+  bool empty() const { return overflow.empty() && inline_count == 0; }
+};
+
 void ColourHandOverBeforeBindLocked(HostSurface *surface, bool take) {
   if (!surface || !surface->handed)
     return;
-  std::vector<HostTexture *> holders;
+  SmallTextureList<> holders;
   for (HostTexture *d : g_colour_handed)
     if (d->colour_from == surface)
       holders.push_back(d);
   if (take) {
     // The destinations whose content is the image as it is: they take it. The image swapped in for the target: one
     // they held before that none holds content in now, else a new one.
-    std::vector<HostTexture *> current;
+    SmallTextureList<> current;
     for (HostTexture *d : holders)
       if (surface->texture && surface->generation == d->colour_generation && surface->writes == d->colour_writes)
         current.push_back(d);
@@ -6130,7 +6229,7 @@ void ColourHandOverBeforeRetireLocked(HostSurface *surface) {
   if (!surface || !surface->handed)
     return;
   const bool list = Video::EnsureCommandListLocked();
-  std::vector<HostTexture *> holders;
+  SmallTextureList<> holders;
   for (HostTexture *d : g_colour_handed)
     if (d->colour_from == surface)
       holders.push_back(d);

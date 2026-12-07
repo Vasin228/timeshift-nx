@@ -18,10 +18,19 @@
 #include "renut_engine/gpu/backend/backend.h"
 #include "renut_engine/gpu/backend/video.h"
 #include "renut_engine/gpu/log.h"
+#if defined(TIMESHIFT_RECOMP)
+#include "perf_breakdown.h"
+#endif
 
+#if defined(TIMESHIFT_DEV_BUILD) && TIMESHIFT_DEV_BUILD
+REXCVAR_DEFINE_DOUBLE(renut_gpu_profile, 2.0, "Nuts&Bolts/Debug",
+                      "Every this many seconds, log the GPU's time per frame by kind of work "
+                      "(draws per target, resolves, mip levels, present). Negative disables in dev build.");
+#else
 REXCVAR_DEFINE_DOUBLE(renut_gpu_profile, 0.0, "Nuts&Bolts/Debug",
                       "Every this many seconds, log the GPU's time per frame by kind of work "
                       "(draws per target, resolves, mip levels, present). 0 = off.");
+#endif
 // banjo-nx (package 28b): the passes split by pixel shader (render/draw.cpp, ShaderProfileLabel), more lines.
 REXCVAR_DECLARE(bool, banjo_renut_diag_gpu_shaders);
 
@@ -30,6 +39,16 @@ namespace renut::gpu::gpu_profile {
 bool g_recording_timed = false;
 
 namespace {
+
+double EffectiveIntervalSeconds() {
+  const double configured = REXCVAR_GET(renut_gpu_profile);
+#if defined(TIMESHIFT_DEV_BUILD) && TIMESHIFT_DEV_BUILD
+  // Legacy timeshift.toml files carry renut_gpu_profile = 0.0; keep pass timings active unless negative.
+  return (configured == 0.0) ? 2.0 : configured;
+#else
+  return configured;
+#endif
+}
 
 // Timestamps one frame may write; past them its work stays with the last
 // kind marked.
@@ -135,7 +154,7 @@ void BeginList(VideoState &s) {
     slot.open = true;
     slot.count = 0;
     slot.list = 0;
-    slot.active = REXCVAR_GET(renut_gpu_profile) > 0.0 && s.device->getCapabilities().queryPools;
+    slot.active = EffectiveIntervalSeconds() > 0.0 && s.device->getCapabilities().queryPools;
     // banjo-nx (2026-10-19, GPU): with the per-shader breakdown (a timestamp at nearly every draw), one frame in
     // kShaderSample is timed; the report's averages are over the timed frames (draws are counted in them only).
     static uint32_t frames_seen = 0;
@@ -188,7 +207,7 @@ void Collect(VideoState &s, uint32_t index) {
     g_totals[slot.labels[i]] += ns[i + 1] - ns[i];
   }
   ++g_frames;
-  Report(REXCVAR_GET(renut_gpu_profile));
+  Report(EffectiveIntervalSeconds());
 }
 
 } // namespace renut::gpu::gpu_profile

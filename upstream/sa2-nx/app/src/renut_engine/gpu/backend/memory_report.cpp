@@ -30,10 +30,19 @@ extern "C" size_t __nx_heap_size;  // libnx; the SDK's runtime_switch.cpp sets i
 #include "renut_engine/gpu/render/surfaces.h"
 #include "renut_engine/gpu/render/textures.h"
 #include "renut_engine/gpu/backend/video.h"
+#if defined(TIMESHIFT_RECOMP)
+#include "perf_breakdown.h"
+#endif
 
+#if defined(TIMESHIFT_DEV_BUILD) && TIMESHIFT_DEV_BUILD
 REXCVAR_DEFINE_DOUBLE(renut_memory_report, 30.0, "Nuts&Bolts/Debug",
                       "Seconds between memory reports in the log (process, GPU and the "
                       "renderer's pools); 0 turns them off.");
+#else
+REXCVAR_DEFINE_DOUBLE(renut_memory_report, 0.0, "Nuts&Bolts/Debug",
+                      "Seconds between memory reports in the log (process, GPU and the "
+                      "renderer's pools); 0 turns them off.");
+#endif
 
 namespace renut::gpu {
 

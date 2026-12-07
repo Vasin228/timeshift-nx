@@ -322,11 +322,19 @@ std::unique_ptr<plume::RenderPipeline> Build(const PipelineKey &key, const Pipel
     desc.stencilFrontFace.passOp = ConvertStencilOp((dc >> 14) & 7);
     desc.stencilFrontFace.depthFailOp = ConvertStencilOp((dc >> 17) & 7);
     if (dc & 0x80) {
+      desc.twoSidedStencil = true;
+      desc.stencilBackReference = key.stencil_ref_mask_bf & 0xFF;
+      desc.stencilBackReadMask = (key.stencil_ref_mask_bf >> 8) & 0xFF;
+      desc.stencilBackWriteMask = (key.stencil_ref_mask_bf >> 16) & 0xFF;
       desc.stencilBackFace.compareFunction = ConvertCompareFunction((dc >> 20) & 7);
       desc.stencilBackFace.failOp = ConvertStencilOp((dc >> 23) & 7);
       desc.stencilBackFace.passOp = ConvertStencilOp((dc >> 26) & 7);
       desc.stencilBackFace.depthFailOp = ConvertStencilOp((dc >> 29) & 7);
     } else {
+      desc.twoSidedStencil = false;
+      desc.stencilBackReference = desc.stencilReference;
+      desc.stencilBackReadMask = desc.stencilReadMask;
+      desc.stencilBackWriteMask = desc.stencilWriteMask;
       desc.stencilBackFace = desc.stencilFrontFace;
     }
   }
@@ -382,8 +390,12 @@ std::unique_ptr<plume::RenderPipeline> Build(const PipelineKey &key, const Pipel
   // mask 0, or every op of both faces KEEP: bits 11-19 front, 23-31 back with bit 7) counts as no stencil writes; the
   // early tests only skip the shader for pixels the tests would have dropped after it (no occlusion queries here).
   if (key.pixel_shader && banjo::renut_gpu::EarlyZOn() && !(dc & 4u)) {
-    const bool stencil_ops = ((dc >> 11) & 0x1FF) != 0 || ((dc & 0x80) && ((dc >> 23) & 0x1FF) != 0);
-    const bool stencil_writes = (dc & 1u) && ((key.stencil_ref_mask >> 16) & 0xFF) != 0 && stencil_ops;
+    const u32 front_wmask = (key.stencil_ref_mask >> 16) & 0xFFu;
+    const bool front_ops = ((dc >> 11) & 0x1FFu) != 0;
+    const bool two_sided = (dc & 0x80u) != 0;
+    const u32 back_wmask = two_sided ? ((key.stencil_ref_mask_bf >> 16) & 0xFFu) : front_wmask;
+    const bool back_ops = two_sided ? (((dc >> 23) & 0x1FFu) != 0) : front_ops;
+    const bool stencil_writes = (dc & 1u) && ((front_ops && front_wmask != 0) || (back_ops && back_wmask != 0));
     if (!stencil_writes)
       spec[spec_count++] = plume::RenderSpecConstant(909, 1);
   }
@@ -660,6 +672,7 @@ struct PipelineList {
                   path.string());
         return;
       }
+      std::setvbuf(out, nullptr, _IOFBF, 16384);
       if (fresh) {
         ListHeader header{};
         std::memcpy(header.magic, kListMagic, 4);
@@ -673,7 +686,6 @@ struct PipelineList {
     const u32 size = u32(record.size());
     std::fwrite(&size, sizeof(size), 1, out);
     std::fwrite(record.data(), 1, record.size(), out);
-    std::fflush(out);
     unsynced = true;
     if (std::chrono::steady_clock::now() - last_sync >= kListSync)
       Sync();
@@ -727,6 +739,7 @@ std::vector<std::unique_ptr<Job>> LoadList() {
     std::memcpy(converted.data(), &h4, sizeof(h4));
   }
   size_t at = sizeof(header);
+  size_t valid_end = at;
   std::vector<char> record;
   while (bytes.size() - at >= sizeof(u32)) {
     u32 size;
@@ -753,6 +766,13 @@ std::vector<std::unique_ptr<Job>> LoadList() {
     if (DecodeRecord(data, data_size, *job) && seen.insert(job->hash).second)
       jobs.push_back(std::move(job));
     at += size;
+    valid_end = at;
+  }
+  if (!v3 && valid_end < bytes.size()) {
+    std::error_code ec;
+    std::filesystem::resize_file(path, valid_end, ec);
+    RGPU_INFO("Pipeline list {}: truncated {} torn trailing bytes at offset {}",
+              path.string(), bytes.size() - valid_end, valid_end);
   }
   if (v3) {
     std::ofstream rewrite(path, std::ios::binary | std::ios::trunc);

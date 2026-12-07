@@ -538,6 +538,7 @@ namespace plume {
             if (!depth || g_deko3dOptions.depthCompression)
                 flags |= DkImageFlags_HwCompression;
         }
+        compressedDepth = depth && ((flags & DkImageFlags_HwCompression) != 0);
         if (desc.flags & (RenderTextureFlag::UNORDERED_ACCESS | RenderTextureFlag::STORAGE))
             flags |= DkImageFlags_UsageLoadStore;
         if (type != DkImageType_3D && canUse2DEngine(format))
@@ -884,10 +885,12 @@ namespace plume {
             return false;
         }
         pthread_attr_destroy(&attr);
-        pthread_detach(thread);
-        logf("device ready: queue with zcull %s, depth targets %scompressed, vertex shader outputs %s, 1 MB of queue "
+        compilePthread = thread;
+        compilePthreadValid = true;
+        logf("device ready: queue with zcull %s, depth targets %scompressed, tiled cache %s, vertex shader outputs %s, 1 MB of queue "
              "command memory; uam compile thread started", g_deko3dOptions.zcull ? "on" : "off",
-             g_deko3dOptions.depthCompression ? "" : "not ", g_deko3dOptions.vsOutputs ? "pruned per pipeline" : "all written");
+             g_deko3dOptions.depthCompression ? "" : "not ", g_deko3dOptions.tiledCache ? "on" : "off",
+             g_deko3dOptions.vsOutputs ? "pruned per pipeline" : "all written");
         return true;
     }
 
@@ -899,9 +902,9 @@ namespace plume {
             compileStop = true;
         }
         compileWake.notify_all();
-        {
-            std::unique_lock<std::mutex> lock(compileMutex);
-            compileDone.wait_for(lock, std::chrono::seconds(2), [this] { return !compilerReady; });
+        if (compilePthreadValid) {
+            pthread_join(compilePthread, nullptr);
+            compilePthreadValid = false;
         }
         collectRetired();
         for (Retired &r : retired) {
@@ -909,12 +912,16 @@ namespace plume {
                 destroyBlock(r.block);
         }
         retired.clear();
-        for (auto &c : chunks)
-            destroyBlock(c.block);
+        for (auto &c : chunks) {
+            if (c.block)
+                destroyBlock(c.block);
+        }
         for (auto &c : codeBlocks)
             destroyBlock(c.first);
         if (pushBlock)
             destroyBlock(pushBlock);
+        if (texSizeBlock)
+            destroyBlock(texSizeBlock);
         if (zeroBlock)
             destroyBlock(zeroBlock);
         if (queue)
@@ -1012,8 +1019,8 @@ namespace plume {
         return true;
     }
 
-    // Image heap: 64 MB chunks (bigger for a bigger image), first fit.
-    static constexpr uint32_t ImageChunkSize = 64u << 20;
+    // Image heap: 32 MB chunks (bigger for a bigger image), first fit.
+    static constexpr uint32_t ImageChunkSize = 32u << 20;
 
     static void chunkFree(Deko3DDevice::Chunk &c, uint32_t offset, uint32_t size) {
         auto it = std::lower_bound(c.freeList.begin(), c.freeList.end(), std::make_pair(offset, 0u));
@@ -1036,6 +1043,8 @@ namespace plume {
         for (int pass = 0; pass < 2; pass++) {
             for (size_t ci = 0; ci < chunks.size(); ci++) {
                 Chunk &c = chunks[ci];
+                if (!c.block)
+                    continue;
                 for (size_t i = 0; i < c.freeList.size(); i++) {
                     const auto [off, len] = c.freeList[i];
                     const uint32_t at = alignUp(off, alignment);
@@ -1061,8 +1070,18 @@ namespace plume {
                     return false;
                 c.size = chunkSize;
                 c.freeList.push_back({0, chunkSize});
-                chunks.push_back(std::move(c));
-                logf("image heap: chunk %zu of %u MiB", chunks.size(), chunkSize >> 20);
+                size_t reuseIdx = chunks.size();
+                for (size_t ci = 0; ci < chunks.size(); ci++) {
+                    if (!chunks[ci].block) {
+                        reuseIdx = ci;
+                        break;
+                    }
+                }
+                if (reuseIdx < chunks.size())
+                    chunks[reuseIdx] = std::move(c);
+                else
+                    chunks.push_back(std::move(c));
+                logf("image heap: chunk %zu of %u MiB", reuseIdx + 1, chunkSize >> 20);
             }
         }
         return false;
@@ -1100,6 +1119,7 @@ namespace plume {
         }
         completedSerial.store(done);
         size_t kept = 0;
+        bool anyChunkFreed = false;
         for (size_t i = 0; i < retired.size(); i++) {
             Retired &r = retired[i];
             // Retired while submission r.serial was being recorded: free once that one has completed.
@@ -1108,7 +1128,11 @@ namespace plume {
                     destroyBlock(r.block);
                 if (r.image.chunk >= 0) {
                     std::lock_guard<std::mutex> heap(heapMutex);
-                    chunkFree(chunks[size_t(r.image.chunk)], r.image.offset, r.image.size);
+                    const size_t ci = size_t(r.image.chunk);
+                    if (ci < chunks.size() && chunks[ci].block && chunks[ci].block == r.image.block) {
+                        chunkFree(chunks[ci], r.image.offset, r.image.size);
+                        anyChunkFreed = true;
+                    }
                 }
             }
             else {
@@ -1116,6 +1140,27 @@ namespace plume {
             }
         }
         retired.resize(kept);
+        if (anyChunkFreed) {
+            std::lock_guard<std::mutex> heap(heapMutex);
+            size_t emptyKeep = SIZE_MAX;
+            for (size_t ci = 0; ci < chunks.size(); ci++) {
+                Chunk &c = chunks[ci];
+                if (!c.block)
+                    continue;
+                if (c.freeList.size() == 1 && c.freeList[0].first == 0 && c.freeList[0].second == c.size) {
+                    if (emptyKeep == SIZE_MAX && c.size == ImageChunkSize) {
+                        emptyKeep = ci;
+                    } else {
+                        const uint32_t mib = c.size >> 20;
+                        destroyBlock(c.block);
+                        c.block = nullptr;
+                        c.size = 0;
+                        c.freeList.clear();
+                        logf("image heap: freed empty chunk %zu (%u MiB)", ci + 1, mib);
+                    }
+                }
+            }
+        }
     }
 
     // ---- shaders
@@ -1312,7 +1357,16 @@ namespace plume {
                          defines.c_str());
                 }
             }
-            uam::Result r = uam::compile(stages[std::min<uint32_t>(job->stage, 5)], job->source->c_str());
+            uam::Result r;
+            try {
+                r = uam::compile(stages[std::min<uint32_t>(job->stage, 5)], job->source->c_str());
+            } catch (const std::exception &e) {
+                r.ok = false;
+                r.log = e.what();
+            } catch (...) {
+                r.ok = false;
+                r.log = "uam::compile threw an unknown exception";
+            }
             g_deko3dStats.shaderCompileNs += armTicksToNs(armGetSystemTick()) - t0;
             g_deko3dStats.shaderCompiles++;
             {
@@ -1343,11 +1397,13 @@ namespace plume {
                     waiterPriority < g_deko3dOptions.compilePriority;
         {
             std::lock_guard<std::mutex> lock(compileMutex);
-            compileQueue.push_back(&job);
             lend = lend && compileThreadHandle != 0;
             if (lend) {
+                compileQueue.insert(compileQueue.begin(), &job);
                 compileWaiters.push_back(waiterPriority);
                 applyCompilePriority();
+            } else {
+                compileQueue.push_back(&job);
             }
         }
         compileWake.notify_one();
@@ -1461,13 +1517,32 @@ namespace plume {
         }
         const uint64_t key = fnv1a64(source.data(), source.size());
         Deko3DShaderVariant *variant = nullptr;
+        bool ownInFlight = false;
         {
-            std::lock_guard<std::mutex> lock(variantMutex);
+            std::unique_lock<std::mutex> lock(variantMutex);
+            variantDone.wait(lock, [&] { return variantsInFlight.count(key) == 0; });
             auto it = variants.find(key);
-            if (it != variants.end())
+            if (it != variants.end()) {
                 variant = it->second.get();
+            } else {
+                variantsInFlight.insert(key);
+                ownInFlight = true;
+            }
         }
-        if (variant == nullptr) {
+        if (ownInFlight) {
+            struct InFlightGuard {
+                Deko3DDevice *dev;
+                uint64_t k;
+                bool active = true;
+                ~InFlightGuard() {
+                    if (active) {
+                        std::lock_guard<std::mutex> lock(dev->variantMutex);
+                        dev->variantsInFlight.erase(k);
+                        dev->variantDone.notify_all();
+                    }
+                }
+            } guard{this, key, true};
+
             std::vector<uint8_t> dksh;
             bool have = false;
             if (defines.empty() && !shader->defaultDksh.empty()) {
@@ -1500,6 +1575,9 @@ namespace plume {
             if (!slot)
                 slot = std::move(fresh);
             variant = slot.get();
+            variantsInFlight.erase(key);
+            guard.active = false;
+            variantDone.notify_all();
         }
         const DkShader *out = variant->valid ? &variant->shader : nullptr;
         std::lock_guard<std::mutex> lock(shader->mutex);
@@ -1750,7 +1828,21 @@ namespace plume {
         p->stencilReadMask = uint8_t(desc.stencilReadMask);
         p->stencilWriteMask = uint8_t(desc.stencilWriteMask);
         p->stencilReference = uint8_t(desc.stencilReference);
+        p->stencilBackReadMask = uint8_t(desc.twoSidedStencil ? desc.stencilBackReadMask : desc.stencilReadMask);
+        p->stencilBackWriteMask = uint8_t(desc.twoSidedStencil ? desc.stencilBackWriteMask : desc.stencilWriteMask);
+        p->stencilBackReference = uint8_t(desc.twoSidedStencil ? desc.stencilBackReference : desc.stencilReference);
         p->dynamicStencilReference = desc.dynamicStencilReferenceEnabled;
+        const bool frontOpsWrite =
+            desc.stencilFrontFace.failOp != RenderStencilOp::KEEP ||
+            desc.stencilFrontFace.passOp != RenderStencilOp::KEEP ||
+            desc.stencilFrontFace.depthFailOp != RenderStencilOp::KEEP;
+        const bool backOpsWrite =
+            desc.stencilBackFace.failOp != RenderStencilOp::KEEP ||
+            desc.stencilBackFace.passOp != RenderStencilOp::KEEP ||
+            desc.stencilBackFace.depthFailOp != RenderStencilOp::KEEP;
+        p->stencilWriteEnable = desc.stencilEnabled &&
+            ((frontOpsWrite && p->stencilWriteMask != 0) ||
+             (backOpsWrite && p->stencilBackWriteMask != 0));
 
         // Vertex input: the vertex shader's attribute i reads the element at its original location vin[i]
         // (tools/deko3d_glsl.py renumbered them to fit uam's 16).
@@ -1799,7 +1891,7 @@ namespace plume {
         h = mixHash(h, &p->colorWrite, sizeof(p->colorWrite));
         h = mixHash(h, p->blendWords, sizeof(p->blendWords));
         h = mixHash(h, &p->depthStencil, sizeof(p->depthStencil));
-        h = mixHash(h, &p->stencilReadMask, 3);
+        h = mixHash(h, &p->stencilReadMask, 6);
         h = mixHash(h, &p->depthBias, sizeof(float) * 3);
         h = mixHash(h, p->attribs, sizeof(DkVtxAttribState) * p->attribCount);
         h = mixHash(h, &p->attribCount, sizeof(p->attribCount));
@@ -1821,7 +1913,8 @@ namespace plume {
                                  {p->blend, sizeof(DkBlendState) * p->blendCount},
                                  {p->blendWords, sizeof(p->blendWords[0]) * p->blendCount}});
         p->groupHash[5] = group({{&p->depthStencil, sizeof(p->depthStencil)}});
-        p->groupHash[6] = group({{&p->stencilReadMask, 1}, {&p->stencilWriteMask, 1}, {&p->stencilReference, 1}});
+        p->groupHash[6] = group({{&p->stencilReadMask, 1}, {&p->stencilWriteMask, 1}, {&p->stencilReference, 1},
+                                 {&p->stencilBackReadMask, 1}, {&p->stencilBackWriteMask, 1}, {&p->stencilBackReference, 1}});
         p->groupHash[7] = group({{&p->depthBias, sizeof(float)}, {&p->depthBiasClamp, sizeof(float)},
                                  {&p->slopeScaledDepthBias, sizeof(float)}});
         p->groupHash[8] = group({{&p->attribCount, sizeof(p->attribCount)},
@@ -1896,6 +1989,7 @@ namespace plume {
             const Deko3DTextureView *v = static_cast<const Deko3DTextureView *>(desc.depthAttachmentView);
             fb->depth = v ? v->view : t->defaultView();
             fb->hasDepth = true;
+            fb->depthTex = t;
             if (fb->colorCount == 0) {
                 fb->width = t->desc.width;
                 fb->height = t->desc.height;

@@ -45,6 +45,18 @@ std::vector<void*> g_free_backings;
 size_t g_committed = 0;
 
 constexpr size_t kPage = 0x1000;
+constexpr size_t kMaxFreeBackings = 8;  // 16 MiB warm backing cache; return excess to heap
+
+void ReturnBacking(void* backing) {
+  if (!backing) {
+    return;
+  }
+  if (g_free_backings.size() < kMaxFreeBackings) {
+    g_free_backings.push_back(backing);
+  } else {
+    free(backing);
+  }
+}
 
 // Returns true if the address is inside any view.
 bool FindView(uint64_t window_address, size_t* view_index, size_t* offset) {
@@ -94,7 +106,9 @@ uint8_t* MakeCodeAlias(void* backing, size_t size) {
   return static_cast<uint8_t*>(alias);
 }
 
-bool MapIntoView(size_t view_index, size_t granule, Chunk& chunk) {
+enum class MapResult { kNoOverlap, kMapped, kError };
+
+MapResult MapIntoView(size_t view_index, size_t granule, Chunk& chunk) {
   View& v = g_views[view_index];
   const size_t granule_start = granule * kGranule;
   const size_t granule_end = granule_start + kGranule;
@@ -102,16 +116,16 @@ bool MapIntoView(size_t view_index, size_t granule, Chunk& chunk) {
   const size_t ov_start = granule_start > v.offset ? granule_start : v.offset;
   const size_t ov_end = granule_end < view_end ? granule_end : view_end;
   if (ov_start >= ov_end) {
-    return false;  // view does not cover this granule
+    return MapResult::kNoOverlap;  // view does not cover this granule
   }
   const size_t src_off = ov_start - granule_start;
   const size_t dst_off = ov_start - v.offset;
   const size_t length = (ov_end - ov_start) & ~(kPage - 1);
   if (length == 0) {
-    return false;
+    return MapResult::kNoOverlap;
   }
   if (v.mapped.size() > granule && v.mapped[granule]) {
-    return true;  // already mapped
+    return MapResult::kMapped;  // already mapped
   }
   void* dst = v.base + dst_off;
   uint8_t* src = chunk.alias + src_off;
@@ -121,13 +135,13 @@ bool MapIntoView(size_t view_index, size_t granule, Chunk& chunk) {
   if (R_FAILED(rc)) {
     REXLOG_ERROR("MapIntoView failed: view={} dst={:p} alias={:p} len=0x{:X} rc=0x{:X}",
                  view_index, static_cast<void*>(dst), static_cast<void*>(src), length, rc);
-    return false;
+    return MapResult::kError;
   }
   if (v.mapped.size() <= granule) {
     v.mapped.resize(granule + 1, false);
   }
   v.mapped[granule] = true;
-  return true;
+  return MapResult::kMapped;
 }
 
 void UnmapFromView(size_t view_index, size_t granule, Chunk& chunk) {
@@ -227,8 +241,21 @@ bool AddView(uint8_t* base, size_t offset, size_t length) {
   g_views.push_back(View{base, offset, length, {}});
 
   // Map any already-committed granules that fall into this view
+  std::vector<size_t> mapped_granules;
   for (auto& [granule, chunk] : g_chunks) {
-    MapIntoView(view_idx, granule, chunk);
+    const MapResult res = MapIntoView(view_idx, granule, chunk);
+    if (res == MapResult::kMapped) {
+      mapped_granules.push_back(granule);
+    } else if (res == MapResult::kError) {
+      for (size_t mg : mapped_granules) {
+        auto it = g_chunks.find(mg);
+        if (it != g_chunks.end()) {
+          UnmapFromView(view_idx, mg, it->second);
+        }
+      }
+      g_views.pop_back();
+      return false;
+    }
   }
   return true;
 }
@@ -251,13 +278,46 @@ bool Commit(size_t offset, size_t length, uint32_t access) {
     return false;  // outside the window
   }
 
+  std::vector<size_t> added_granules;
+  std::vector<std::pair<size_t, size_t>> added_view_maps;
+  auto rollback = [&]() {
+    for (auto it = added_view_maps.rbegin(); it != added_view_maps.rend(); ++it) {
+      auto cit = g_chunks.find(it->first);
+      if (cit != g_chunks.end()) {
+        UnmapFromView(it->second, it->first, cit->second);
+      }
+    }
+    for (auto it = added_granules.rbegin(); it != added_granules.rend(); ++it) {
+      auto cit = g_chunks.find(*it);
+      if (cit != g_chunks.end()) {
+        for (size_t v = 0; v < g_views.size(); ++v) {
+          UnmapFromView(v, *it, cit->second);
+        }
+        svcUnmapProcessCodeMemory(GetProcHandle(),
+                                  reinterpret_cast<u64>(cit->second.alias),
+                                  reinterpret_cast<u64>(cit->second.backing), kGranule);
+        ReturnBacking(cit->second.backing);
+        g_chunks.erase(cit);
+        g_committed -= kGranule;
+      }
+    }
+  };
+
   for (size_t granule = first; granule < last; ++granule) {
     auto it = g_chunks.find(granule);
     if (it != g_chunks.end()) {
       it->second.access |= access;
       // Ensure mapped in all views covering this granule
       for (size_t v = 0; v < g_views.size(); ++v) {
-        MapIntoView(v, granule, it->second);
+        const bool was_mapped = granule < g_views[v].mapped.size() && g_views[v].mapped[granule];
+        const MapResult res = MapIntoView(v, granule, it->second);
+        if (res == MapResult::kError) {
+          rollback();
+          return false;
+        }
+        if (res == MapResult::kMapped && !was_mapped) {
+          added_view_maps.emplace_back(granule, v);
+        }
       }
       continue;
     }
@@ -271,21 +331,28 @@ bool Commit(size_t offset, size_t length, uint32_t access) {
     if (!backing) {
       REXLOG_ERROR("Commit: memalign failed for granule {} (committed={} MB)", granule,
                    g_committed / (1024 * 1024));
+      rollback();
       return false;
     }
     memset(backing, 0, kGranule);
     uint8_t* alias = MakeCodeAlias(backing, kGranule);
     if (!alias) {
-      g_free_backings.push_back(backing);
+      ReturnBacking(backing);
+      rollback();
       return false;
     }
     Chunk chunk{backing, alias, access};
     g_chunks[granule] = chunk;
     g_committed += kGranule;
+    added_granules.push_back(granule);
 
     // Immediately map into all registered views that cover this granule!
     for (size_t v = 0; v < g_views.size(); ++v) {
-      MapIntoView(v, granule, chunk);
+      const MapResult res = MapIntoView(v, granule, chunk);
+      if (res == MapResult::kError) {
+        rollback();
+        return false;
+      }
     }
   }
   return true;
@@ -307,7 +374,7 @@ bool Decommit(size_t offset, size_t length) {
     svcUnmapProcessCodeMemory(GetProcHandle(),
                               reinterpret_cast<u64>(chunk.alias),
                               reinterpret_cast<u64>(chunk.backing), kGranule);
-    g_free_backings.push_back(chunk.backing);
+    ReturnBacking(chunk.backing);
     g_chunks.erase(it);
     g_committed -= kGranule;
   }
@@ -330,7 +397,7 @@ bool EnsureMapped(uint64_t window_address) {
   if (it == g_chunks.end()) {
     return false;  // not committed
   }
-  return MapIntoView(view_index, granule, it->second);
+  return MapIntoView(view_index, granule, it->second) == MapResult::kMapped;
 }
 
 bool Protect(uint8_t* address, size_t length, uint32_t access, uint32_t* out_old) {
@@ -358,14 +425,18 @@ bool Protect(uint8_t* address, size_t length, uint32_t access, uint32_t* out_old
       } else {
         // Restore mapping
         for (size_t v = 0; v < g_views.size(); ++v) {
-          MapIntoView(v, granule, it->second);
+          if (MapIntoView(v, granule, it->second) == MapResult::kError) {
+            return false;
+          }
         }
       }
     } else {
       if (access & 1) {
         it->second.access |= access;
         for (size_t v = 0; v < g_views.size(); ++v) {
-          MapIntoView(v, granule, it->second);
+          if (MapIntoView(v, granule, it->second) == MapResult::kError) {
+            return false;
+          }
         }
       }
       // Sub-granule protect without read access (e.g. 4KB/64KB stack guard page)

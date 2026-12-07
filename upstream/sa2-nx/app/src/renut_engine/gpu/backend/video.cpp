@@ -695,7 +695,7 @@ void CollectGpuTime(VideoState &s, uint32_t slot) {
   plume::RenderQueryPool *pool = s.timestamps[slot].get();
   if (!pool || !lists)
     return;
-  pool->queryResults();
+  pool->queryResults(lists * 2);
   const uint64_t *ns = pool->getResults();
   uint64_t total = 0;
   for (uint32_t i = 0; i < lists; ++i) {

@@ -75,6 +75,7 @@ class DeviceRegistry {
   SourceRuntime &runtime_;SourceConfig config_;
   std::mutex mutex_;
   std::vector<std::pair<uint32_t,std::shared_ptr<Entry>>> entries_;
+  std::vector<std::shared_ptr<Entry>> retired_pins_;
   std::atomic<uint32_t> fast_addr_{0};
   std::atomic<Entry*> fast_entry_{nullptr};
   std::shared_ptr<Entry> Find(uint32_t device);

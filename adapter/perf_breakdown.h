@@ -117,7 +117,20 @@ inline constexpr int kCampaignLevelCount =
 
 inline thread_local int t_fence_wait_depth = 0;
 
+#ifndef TIMESHIFT_DEV_BUILD
+#define TIMESHIFT_DEV_BUILD 0
+#endif
+
+#ifndef TIMESHIFT_DEV_VERSION_STR
+#define TIMESHIFT_DEV_VERSION_STR "p310-notel"
+#endif
+
+#ifndef TIMESHIFT_DETAILED_TELEMETRY
+#define TIMESHIFT_DETAILED_TELEMETRY 0
+#endif
+
 struct FenceWaitScope {
+#if TIMESHIFT_DETAILED_TELEMETRY
   bool outer = false;
   uint64_t start = 0;
 
@@ -138,11 +151,11 @@ struct FenceWaitScope {
       }
     }
   }
-};
-
-#ifndef TIMESHIFT_DETAILED_TELEMETRY
-#define TIMESHIFT_DETAILED_TELEMETRY 0
+#else
+  FenceWaitScope() noexcept = default;
+  ~FenceWaitScope() noexcept = default;
 #endif
+};
 
 struct ScopedTick {
 #if TIMESHIFT_DETAILED_TELEMETRY

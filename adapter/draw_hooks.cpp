@@ -76,7 +76,9 @@ bool IsInsideUpScope() { return current_up != nullptr; }
 
 REX_EXTERN(sub_826505F0) {
   try {
+#if TIMESHIFT_DETAILED_TELEMETRY
     const uint64_t t0 = timeshift::telemetry::NowTicks();
+#endif
     const auto device = ctx.r3.u32;
     if (!HooksActive()) {
       __imp__sub_826505F0(ctx, base);
@@ -94,8 +96,10 @@ REX_EXTERN(sub_826505F0) {
     }
     timeshift::renderer::DrawIndexed(device, ctx.r4.u32, ctx.r5.s32, ctx.r6.u32, ctx.r7.u32);
     const uint64_t p2 = timeshift::renderer::ConsumeImmediatePending(device);
+#if TIMESHIFT_DETAILED_TELEMETRY
     const uint64_t t1 = timeshift::telemetry::NowTicks();
     timeshift::telemetry::g_ticks_draw_adapter.fetch_add(t1 > t0 ? (t1 - t0) : 0, std::memory_order_relaxed);
+#endif
     static const bool skip_orig = REXCVAR_GET(renut_skip_orig_d3d);
     if (!skip_orig && (p2 & 0x1E0000ULL) != 0) {
       const uint64_t saved_lr = ctx.lr;
@@ -103,11 +107,13 @@ REX_EXTERN(sub_826505F0) {
       ctx.r4.u64 = p2;
       __imp__sub_82655E00(ctx, base);
       ctx.lr = saved_lr;
+#if TIMESHIFT_DETAILED_TELEMETRY
       const uint64_t t2 = timeshift::telemetry::NowTicks();
       const uint64_t dt = t2 > t1 ? (t2 - t1) : 0;
       timeshift::telemetry::g_ticks_orig_d3d.fetch_add(dt, std::memory_order_relaxed);
       timeshift::telemetry::g_orig_ticks_didx.fetch_add(dt, std::memory_order_relaxed);
       timeshift::telemetry::g_orig_cnt_didx.fetch_add(1, std::memory_order_relaxed);
+#endif
     }
   } catch (const std::exception& e) {
     std::fprintf(stderr, "[draw] sub_826505F0 EXCEPTION: %s\n", e.what());
@@ -119,7 +125,11 @@ REX_EXTERN(sub_826505F0) {
 REX_EXTERN(sub_8264FFD8) {
   try {
     const bool outer = (current_up == nullptr);
+#if TIMESHIFT_DETAILED_TELEMETRY
     const uint64_t t0 = outer ? timeshift::telemetry::NowTicks() : 0;
+#else
+    (void)outer;
+#endif
     const auto device = ctx.r3.u32;
     if (!HooksActive()) {
       __imp__sub_8264FFD8(ctx, base);
@@ -145,13 +155,18 @@ REX_EXTERN(sub_8264FFD8) {
       }
       return;
     }
+#if TIMESHIFT_DETAILED_TELEMETRY
     const uint64_t t1 = outer ? timeshift::telemetry::NowTicks() : 0;
+#endif
     UpScope scope;
     __imp__sub_8264FFD8(ctx, base);
+#if TIMESHIFT_DETAILED_TELEMETRY
     const uint64_t t2 = outer ? timeshift::telemetry::NowTicks() : 0;
+#endif
     if (scope.result.succeeded) {
       timeshift::renderer::DrawVerticesUP(device, primitive, count, data, stride);
     }
+#if TIMESHIFT_DETAILED_TELEMETRY
     if (outer) {
       const uint64_t t3 = timeshift::telemetry::NowTicks();
       const uint64_t adp = (t1 > t0 ? (t1 - t0) : 0) + (t3 > t2 ? (t3 - t2) : 0);
@@ -161,6 +176,7 @@ REX_EXTERN(sub_8264FFD8) {
       timeshift::telemetry::g_orig_ticks_up.fetch_add(dt, std::memory_order_relaxed);
       timeshift::telemetry::g_orig_cnt_up.fetch_add(1, std::memory_order_relaxed);
     }
+#endif
   } catch (const std::exception& e) {
     std::fprintf(stderr, "[draw] sub_8264FFD8 EXCEPTION: %s\n", e.what());
     std::fflush(stderr);
@@ -171,7 +187,11 @@ REX_EXTERN(sub_8264FFD8) {
 REX_EXTERN(sub_82650550) {
   try {
     const bool outer = (current_up == nullptr);
+#if TIMESHIFT_DETAILED_TELEMETRY
     const uint64_t t0 = outer ? timeshift::telemetry::NowTicks() : 0;
+#else
+    (void)outer;
+#endif
     const auto device = ctx.r3.u32;
     if (!HooksActive()) {
       __imp__sub_82650550(ctx, base);
@@ -199,13 +219,18 @@ REX_EXTERN(sub_82650550) {
       }
       return;
     }
+#if TIMESHIFT_DETAILED_TELEMETRY
     const uint64_t t1 = outer ? timeshift::telemetry::NowTicks() : 0;
+#endif
     UpScope scope;
     __imp__sub_82650550(ctx, base);
+#if TIMESHIFT_DETAILED_TELEMETRY
     const uint64_t t2 = outer ? timeshift::telemetry::NowTicks() : 0;
+#endif
     if (scope.result.succeeded) {
       timeshift::renderer::DrawIndexedUP(device, primitive, minimum, vertices, count, indices, format, data, stride);
     }
+#if TIMESHIFT_DETAILED_TELEMETRY
     if (outer) {
       const uint64_t t3 = timeshift::telemetry::NowTicks();
       const uint64_t adp = (t1 > t0 ? (t1 - t0) : 0) + (t3 > t2 ? (t3 - t2) : 0);
@@ -215,6 +240,7 @@ REX_EXTERN(sub_82650550) {
       timeshift::telemetry::g_orig_ticks_up.fetch_add(dt, std::memory_order_relaxed);
       timeshift::telemetry::g_orig_cnt_up.fetch_add(1, std::memory_order_relaxed);
     }
+#endif
   } catch (const std::exception& e) {
     std::fprintf(stderr, "[draw] sub_82650550 EXCEPTION: %s\n", e.what());
     std::fflush(stderr);
@@ -225,7 +251,9 @@ REX_EXTERN(sub_82650550) {
 REX_EXTERN(sub_8264FB38) {
   try {
     const bool is_nested = (current_up != nullptr);
+#if TIMESHIFT_DETAILED_TELEMETRY
     const uint64_t t0 = !is_nested ? timeshift::telemetry::NowTicks() : 0;
+#endif
     const auto device = ctx.r3.u32;
     if (!HooksActive()) {
       __imp__sub_8264FB38(ctx, base);
@@ -244,14 +272,19 @@ REX_EXTERN(sub_8264FB38) {
     }
     const auto primitive = ctx.r4.u32, count = ctx.r5.u32, stride = ctx.r6.u32;
     if (!is_nested) timeshift::renderer::FlushPendingDraw(device);
+#if TIMESHIFT_DETAILED_TELEMETRY
     const uint64_t t1 = !is_nested ? timeshift::telemetry::NowTicks() : 0;
+#endif
     __imp__sub_8264FB38(ctx, base);
+#if TIMESHIFT_DETAILED_TELEMETRY
     const uint64_t t2 = !is_nested ? timeshift::telemetry::NowTicks() : 0;
+#endif
     if (current_up) current_up->succeeded = (ctx.r3.u32 != 0);
     if (!is_nested && ctx.r3.u32) {
       timeshift::renderer::BeginVerticesCompleted(device, primitive, count, stride, ctx.r3.u32);
     }
     if (!is_nested) sa2::renut::MarkAll();
+#if TIMESHIFT_DETAILED_TELEMETRY
     if (!is_nested) {
       const uint64_t t3 = timeshift::telemetry::NowTicks();
       const uint64_t adp = (t1 > t0 ? (t1 - t0) : 0) + (t3 > t2 ? (t3 - t2) : 0);
@@ -261,6 +294,7 @@ REX_EXTERN(sub_8264FB38) {
       timeshift::telemetry::g_orig_ticks_up.fetch_add(dt, std::memory_order_relaxed);
       timeshift::telemetry::g_orig_cnt_up.fetch_add(1, std::memory_order_relaxed);
     }
+#endif
   } catch (const std::exception& e) {
     std::fprintf(stderr, "[draw] sub_8264FB38 EXCEPTION: %s\n", e.what());
     std::fflush(stderr);
@@ -271,7 +305,9 @@ REX_EXTERN(sub_8264FB38) {
 REX_EXTERN(sub_82650020) {
   try {
     const bool is_nested = (current_up != nullptr);
+#if TIMESHIFT_DETAILED_TELEMETRY
     const uint64_t t0 = !is_nested ? timeshift::telemetry::NowTicks() : 0;
+#endif
     const auto device = ctx.r3.u32;
     if (!HooksActive()) {
       __imp__sub_82650020(ctx, base);
@@ -296,9 +332,13 @@ REX_EXTERN(sub_82650020) {
     const int32_t vertex_base = ctx.r5.s32;
     const auto format = ctx.r8.u32, stride = ctx.r9.u32;
     if (!is_nested) timeshift::renderer::FlushPendingDraw(device);
+#if TIMESHIFT_DETAILED_TELEMETRY
     const uint64_t t1 = !is_nested ? timeshift::telemetry::NowTicks() : 0;
+#endif
     __imp__sub_82650020(ctx, base);
+#if TIMESHIFT_DETAILED_TELEMETRY
     const uint64_t t2 = !is_nested ? timeshift::telemetry::NowTicks() : 0;
+#endif
     if (current_up) current_up->succeeded = (ctx.r3.u32 == 0);
     if (!is_nested && ctx.r3.u32 == 0) {
       timeshift::renderer::BeginIndexedCompleted(
@@ -306,6 +346,7 @@ REX_EXTERN(sub_82650020) {
           Word(base, out_vertices), Word(base, out_indices));
     }
     if (!is_nested) sa2::renut::MarkAll();
+#if TIMESHIFT_DETAILED_TELEMETRY
     if (!is_nested) {
       const uint64_t t3 = timeshift::telemetry::NowTicks();
       const uint64_t adp = (t1 > t0 ? (t1 - t0) : 0) + (t3 > t2 ? (t3 - t2) : 0);
@@ -315,6 +356,7 @@ REX_EXTERN(sub_82650020) {
       timeshift::telemetry::g_orig_ticks_up.fetch_add(dt, std::memory_order_relaxed);
       timeshift::telemetry::g_orig_cnt_up.fetch_add(1, std::memory_order_relaxed);
     }
+#endif
   } catch (const std::exception& e) {
     std::fprintf(stderr, "[draw] sub_82650020 EXCEPTION: %s\n", e.what());
     std::fflush(stderr);
@@ -324,7 +366,9 @@ REX_EXTERN(sub_82650020) {
 
 REX_EXTERN(sub_8264A810) {
   try {
+#if TIMESHIFT_DETAILED_TELEMETRY
     const uint64_t t0 = timeshift::telemetry::NowTicks();
+#endif
     const auto device = ctx.r3.u32;
     if (!HooksActive()) {
       __imp__sub_8264A810(ctx, base);
@@ -341,15 +385,19 @@ REX_EXTERN(sub_8264A810) {
       return;
     }
     timeshift::renderer::ClearFrame(device, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, float(ctx.f1.f64), ctx.r8.u32);
+#if TIMESHIFT_DETAILED_TELEMETRY
     const uint64_t t1 = timeshift::telemetry::NowTicks();
     timeshift::telemetry::g_ticks_draw_adapter.fetch_add(t1 > t0 ? (t1 - t0) : 0, std::memory_order_relaxed);
+#endif
     __imp__sub_8264A810(ctx, base);
     sa2::renut::MarkAll();
+#if TIMESHIFT_DETAILED_TELEMETRY
     const uint64_t t2 = timeshift::telemetry::NowTicks();
     const uint64_t dt = t2 > t1 ? (t2 - t1) : 0;
     timeshift::telemetry::g_ticks_orig_d3d.fetch_add(dt, std::memory_order_relaxed);
     timeshift::telemetry::g_orig_ticks_clr.fetch_add(dt, std::memory_order_relaxed);
     timeshift::telemetry::g_orig_cnt_clr.fetch_add(1, std::memory_order_relaxed);
+#endif
   } catch (const std::exception& e) {
     std::fprintf(stderr, "[draw] sub_8264A810 EXCEPTION: %s\n", e.what());
     std::fflush(stderr);
@@ -359,7 +407,9 @@ REX_EXTERN(sub_8264A810) {
 
 REX_EXTERN(sub_8264C8E8) {
   try {
+#if TIMESHIFT_DETAILED_TELEMETRY
     const uint64_t t0 = timeshift::telemetry::NowTicks();
+#endif
     const auto device = ctx.r3.u32;
     if (!HooksActive()) {
       __imp__sub_8264C8E8(ctx, base);
@@ -379,15 +429,19 @@ REX_EXTERN(sub_8264C8E8) {
         device, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32,
         ctx.r8.u32, ctx.r9.u32, ctx.r10.u32, float(ctx.f1.f64),
         Word(base, ctx.r1.u32 + resolve_stencil), Word(base, ctx.r1.u32 + resolve_parameters));
+#if TIMESHIFT_DETAILED_TELEMETRY
     const uint64_t t1 = timeshift::telemetry::NowTicks();
     timeshift::telemetry::g_ticks_draw_adapter.fetch_add(t1 > t0 ? (t1 - t0) : 0, std::memory_order_relaxed);
+#endif
     __imp__sub_8264C8E8(ctx, base);
     sa2::renut::MarkAll();
+#if TIMESHIFT_DETAILED_TELEMETRY
     const uint64_t t2 = timeshift::telemetry::NowTicks();
     const uint64_t dt = t2 > t1 ? (t2 - t1) : 0;
     timeshift::telemetry::g_ticks_orig_d3d.fetch_add(dt, std::memory_order_relaxed);
     timeshift::telemetry::g_orig_ticks_res.fetch_add(dt, std::memory_order_relaxed);
     timeshift::telemetry::g_orig_cnt_res.fetch_add(1, std::memory_order_relaxed);
+#endif
   } catch (const std::exception& e) {
     std::fprintf(stderr, "[draw] sub_8264C8E8 EXCEPTION: %s\n", e.what());
     std::fflush(stderr);

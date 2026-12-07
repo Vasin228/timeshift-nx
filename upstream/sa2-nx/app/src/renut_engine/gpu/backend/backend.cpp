@@ -404,12 +404,12 @@ GpuMemoryUsage QueryGpuMemory(plume::RenderDevice *device) {
     usage.local_used = st.imageBytes + st.bufferBytes + st.codeBytes + st.commandBytes;
     usage.local_budget = 0;
 #if defined(__SWITCH__)
-    const struct mallinfo mi = mallinfo();
+    // O(1) contiguous heap headroom without calling mallinfo() (which walks tens of thousands
+    // of fragmented free chunks under __malloc_lock while RenderThread holds State().mutex).
     char *brk = static_cast<char *>(sbrk(0));
     const uint64_t heap_total =
         fake_heap_end > fake_heap_start ? uint64_t(fake_heap_end - fake_heap_start) : 0;
-    const uint64_t heap_free =
-        uint64_t(uint32_t(mi.fordblks)) + (fake_heap_end > brk ? uint64_t(fake_heap_end - brk) : 0);
+    const uint64_t heap_free = fake_heap_end > brk ? uint64_t(fake_heap_end - brk) : 0;
     usage.shared_budget = heap_total;
     usage.shared_used = heap_total > heap_free ? heap_total - heap_free : 0;
 #endif

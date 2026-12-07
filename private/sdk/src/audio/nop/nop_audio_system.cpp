@@ -19,6 +19,9 @@
 
 #if defined(__SWITCH__)
 #include <switch.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -248,6 +251,22 @@ class SwitchAudoutDriver : public AudioDriver {
     float stereo[kStereoValues];
     conversion::sequential_6_BE_to_interleaved_2_LE(stereo, guest, kChannelSamples, fold, gain);
 
+#if defined(__aarch64__)
+    const float32x4_t v_scale = vdupq_n_f32(0.75f * 32767.0f);
+    const float32x4_t v_min = vdupq_n_f32(-32767.0f);
+    const float32x4_t v_max = vdupq_n_f32(32767.0f);
+    int16_t* dst = staging_ + staging_used_;
+    for (uint32_t i = 0; i < kStereoValues; i += 8) {
+      const float32x4_t a =
+          vminq_f32(vmaxq_f32(vmulq_f32(vld1q_f32(&stereo[i]), v_scale), v_min), v_max);
+      const float32x4_t b =
+          vminq_f32(vmaxq_f32(vmulq_f32(vld1q_f32(&stereo[i + 4]), v_scale), v_min), v_max);
+      const int16x8_t q =
+          vcombine_s16(vqmovn_s32(vcvtnq_s32_f32(a)), vqmovn_s32(vcvtnq_s32_f32(b)));
+      vst1q_s16(dst + i, q);
+    }
+    staging_used_ += kStereoValues;
+#else
     for (uint32_t i = 0; i < kStereoValues; ++i) {
       float v = stereo[i] * 0.75f;
       v = v < -1.0f ? -1.0f : (v > 1.0f ? 1.0f : v);
@@ -256,6 +275,7 @@ class SwitchAudoutDriver : public AudioDriver {
       nonzero_values_ += sample != 0;
       peak_sample_ = std::max(peak_sample_, uint32_t(std::abs(int(sample))));
     }
+#endif
     if (staging_used_ * sizeof(int16_t) < kBufferBytes) {
       return;
     }
@@ -284,6 +304,7 @@ class SwitchAudoutDriver : public AudioDriver {
     buffer->buffer_size = kBufferAllocBytes;
     buffer->data_offset = 0;
     buffer->next = nullptr;
+    bool append_failed = false;
     {
       std::lock_guard<std::mutex> lock(queue_mutex_);
       in_flight_.push_back(buffer);
@@ -291,9 +312,18 @@ class SwitchAudoutDriver : public AudioDriver {
         REXAPU_ERROR("Switch audout: append failed, dropping audio");
         in_flight_.pop_back();
         free_.push_back(buffer);
-        AccountDroppedBuffer();
-        return;
+        append_failed = true;
       }
+    }
+    if (append_failed) {
+      AccountDroppedBuffer();
+      if ((drop_count_ == 1 || (drop_count_ % 64) == 0) && playback_running_) {
+        AudioOutState state = AudioOutState_Stopped;
+        if (R_SUCCEEDED(audoutGetAudioOutState(&state)) && state == AudioOutState_Stopped) {
+          audoutStartAudioOut();
+        }
+      }
+      return;
     }
     ++submitted_buffers_;
     if (rex_watchdog_note_audout) {

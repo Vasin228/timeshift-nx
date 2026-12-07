@@ -13,6 +13,7 @@
 #include "plume_render_interface.h"
 
 #include <deko3d.h>
+#include <pthread.h>
 
 #include <array>
 #include <atomic>
@@ -23,8 +24,8 @@
 #include <memory>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace plume {
@@ -55,6 +56,7 @@ namespace plume {
         // banjo-nx (2026-10-19): copy-engine and 2D-engine work, by kind (each fenced by Full barriers in Renut):
         // buffer copies, buffer-to-image (texture uploads), image-to-buffer (readbacks), image copies, resolves, blits.
         std::atomic<uint64_t> copyBuffer{0}, copyUpload{0}, copyReadback{0}, copyImage{0}, copyResolve{0}, copyBlit{0};
+        std::atomic<uint64_t> tiledCacheFlushes{0}, depthResolves{0};
     };
     // banjo-nx (2026-10-19, render-thread proposal 13): read inline (no call per draw).
     extern Deko3DStats g_deko3dStats;
@@ -107,6 +109,8 @@ namespace plume {
         Deko3DImageAlloc alloc;
         bool ownsMemory = true;
         bool valid = false;
+        bool compressedDepth = false;
+        mutable bool depthNeedsResolve = false;
 
         Deko3DTexture(Deko3DDevice *device, const RenderTextureDesc &desc);
         Deko3DTexture(Deko3DDevice *device) : device(device) {} // swapchain images
@@ -243,8 +247,10 @@ namespace plume {
         uint32_t blendCount = 0;
         DkDepthStencilState depthStencil{};
         uint8_t stencilReadMask = 0xFF, stencilWriteMask = 0xFF, stencilReference = 0;
+        uint8_t stencilBackReadMask = 0xFF, stencilBackWriteMask = 0xFF, stencilBackReference = 0;
         bool stencilEnabled = false;
         bool dynamicStencilReference = false;
+        bool stencilWriteEnable = false;
         float depthBias = 0.0f, depthBiasClamp = 0.0f, slopeScaledDepthBias = 0.0f;
         bool dynamicDepthBias = false;
         DkVtxAttribState attribs[32]{};
@@ -285,6 +291,7 @@ namespace plume {
         uint32_t colorCount = 0;
         DkImageView depth{};
         bool hasDepth = false;
+        const Deko3DTexture *depthTex = nullptr;
         uint32_t width = 0, height = 0;
         bool srgb[8] = {};
         uint32_t getWidth() const override { return width; }
@@ -424,12 +431,16 @@ namespace plume {
         // banjo-nx (2026-10-19, render-thread proposal 13): per-draw counters of this list, added to the totals at end()
         // (no atomic read-modify-write per draw: the A57 has no LSE).
         uint64_t statDraws = 0, statWindowDraws = 0;
+        bool tiledCacheEnabled = false;
+        bool tiledCacheDirty = false;
         void emitBarrier(DkBarrier mode, uint32_t invalidate);
+        void flushTiledCache();
         void flushBarriers() {
             if (pendingBarrier)
                 emitBarrier(pendingBarrierMode, pendingBarrierInvalidate);
         }
         void invalidateZcullAfterCopy(const Deko3DTexture *dst);
+        bool resolveCompressedDepth(const Deko3DTexture *t);
         uint64_t currentEpoch() const;
         void bindGraphicsBuffers();
         void bindTextures();
@@ -498,10 +509,13 @@ namespace plume {
         std::vector<std::pair<DkMemBlock, uint32_t>> codeBlocks; // block, used
         std::atomic<uint64_t> codeEpoch{1}; // advances with each code load (command lists invalidate the shader cache)
         std::unordered_map<uint64_t, std::unique_ptr<Deko3DShaderVariant>> variants; // by variant source hash
+        std::unordered_set<uint64_t> variantsInFlight;
+        std::condition_variable variantDone;
         std::mutex variantMutex;
 
         // The uam worker: one thread (uam is not reentrant), 8 MB of stack.
-        std::thread compileThread;
+        pthread_t compilePthread{};
+        bool compilePthreadValid = false;
         std::mutex compileMutex;
         std::condition_variable compileWake, compileDone;
         struct CompileJob {
@@ -686,6 +700,7 @@ namespace plume {
         // waits for the work before it but keeps the texture cache: only a read after a write needs it invalidated,
         // and that read's own transition does it.
         bool leanBarriers = false;
+        bool tiledCache = false;
     };
     void Deko3DSetOptions(const Deko3DOptions &options);
     // banjo-nx (2026-10-19, render-thread proposal 13): read inline (barriers() reads it per call).

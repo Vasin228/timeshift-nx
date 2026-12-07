@@ -50,8 +50,13 @@ REXCVAR_DEFINE_BOOL(renut_audio_reverb, false, "Renut",
 REXCVAR_DEFINE_BOOL(renut_audio_reverb, true, "Renut",
                     "Enable FMOD software SFX reverb DSP");
 #endif
+#if TIMESHIFT_DEV_BUILD
+REXCVAR_DEFINE_BOOL(renut_guest_profiler, true, "Renut",
+                    "Enable 268Hz guest hotspot sampler on Core 2 (Stage 8 profiling)");
+#else
 REXCVAR_DEFINE_BOOL(renut_guest_profiler, false, "Renut",
                     "Enable 268Hz guest hotspot sampler on Core 2 (Stage 8 profiling)");
+#endif
 
 REX_EXTERN(__imp__sub_8264B1A8);
 REX_EXTERN(__imp__sub_8264AD00);
@@ -83,6 +88,9 @@ REX_EXTERN(__imp__sub_82B08E80);
 REX_EXTERN(__imp__sub_8218CA80);
 REX_EXTERN(__imp__sub_821F4168);
 REX_EXTERN(__imp__sub_821FD330);
+REX_EXTERN(__imp__sub_821FDEF0);
+REX_EXTERN(sub_821FDE98);
+REX_EXTERN(sub_821EFB10);
 REX_EXTERN(__imp__sub_82290748);
 REX_EXTERN(__imp__sub_82401388);
 REX_EXTERN(__imp__sub_82401D20);
@@ -96,7 +104,7 @@ REX_EXTERN(sub_8228FF80);
 REX_EXTERN(sub_822FE0A0);
 REX_EXTERN(sub_82401888);
 
-#if defined(__SWITCH__)
+#if defined(__SWITCH__) && TIMESHIFT_DEV_BUILD
 extern "C" {
 struct RexWatchdogThreadSnap {
   uint32_t tid;
@@ -121,7 +129,9 @@ void rex_watchdog_set_render_stage(uint32_t stage);
 namespace {
 
 thread_local bool g_thread_core_pinned = false;
+#if TIMESHIFT_DETAILED_TELEMETRY
 thread_local uint64_t g_prev_thread_cpu_ticks = 0;
+#endif
 
 inline uint32_t CrtPhysOff(uint32_t ea) noexcept {
 #if REX_PLATFORM_WIN32 || (REX_PLATFORM_MAC && defined(__aarch64__))
@@ -203,15 +213,25 @@ Mutex g_mutex = 0;
 struct HeapGuard {
   HeapGuard() {
     mutexLock(&g_mutex);
+#if TIMESHIFT_DEV_BUILD
     rex_watchdog_set_heap_owner(static_cast<uint32_t>(timeshift::telemetry::t_thread_role + 1));
+#endif
   }
   ~HeapGuard() {
+#if TIMESHIFT_DEV_BUILD
     rex_watchdog_set_heap_op(0u);
     rex_watchdog_set_heap_owner(0u);
+#endif
     mutexUnlock(&g_mutex);
   }
 };
-inline void SetHeapOp(uint32_t op) { rex_watchdog_set_heap_op(op); }
+inline void SetHeapOp(uint32_t op) {
+#if TIMESHIFT_DEV_BUILD
+  rex_watchdog_set_heap_op(op);
+#else
+  (void)op;
+#endif
+}
 #else
 std::mutex g_mutex;
 using HeapGuard = std::lock_guard<std::mutex>;
@@ -364,9 +384,14 @@ uint32_t ReallocLocked(uint8_t* base, uint32_t old_va, uint32_t new_size) {
   SetHeapOp(3u);
   ++g_realloc_cnt;
   if (old_va == 0u) return MallocLocked(base, new_size);
+  if (new_size == 0u) {
+    FreeLocked(base, old_va);
+    SetHeapOp(3u);
+    return 0u;
+  }
   if (new_size > kMaxValidReq) return 0u;
   if (old_va < 0x40000000u || old_va >= 0x7F000000u) return 0u;
-  const uint32_t req = (new_size == 0u) ? 16u : new_size;
+  const uint32_t req = new_size;
   auto* hdr = reinterpret_cast<AllocHdr*>(base + old_va - 16u);
   if (hdr->magic != kMagic) return 0u;
   const uint32_t old_size = hdr->size;
@@ -395,6 +420,7 @@ uint32_t ReallocLocked(uint8_t* base, uint32_t old_va, uint32_t new_size) {
 }
 
 void LogWindowSummary() {
+#if TIMESHIFT_DETAILED_TELEMETRY
   uint32_t active_arenas = 0;
   uint64_t live = 0;
   uint64_t allocs = 0, frees = 0, reallocs = 0;
@@ -418,11 +444,12 @@ void LogWindowSummary() {
   REXLOG_INFO("[heap-o1] 300f: arenas={} ({} MiB) live={} alloc/f={:.1f} free/f={:.1f} realloc/f={:.1f} huge={}",
               active_arenas, active_arenas * (kArenaSize >> 20), live,
               double(allocs) / 300.0, double(frees) / 300.0, double(reallocs) / 300.0, huge);
+#endif
 }
 
 }  // namespace o1_guest_heap
 
-#if defined(__SWITCH__)
+#if defined(__SWITCH__) && TIMESHIFT_DEV_BUILD
 namespace guest_profiler {
 
 inline constexpr uint32_t kGuestCodeBegin = 0x82140000u;
@@ -640,7 +667,7 @@ void LogTopSlots(const char* tag, const ProfSlot (&top)[N], size_t begin, size_t
 
 namespace timeshift::telemetry {
 void FlushGuestProfilerWindow() {
-#if defined(__SWITCH__)
+#if defined(__SWITCH__) && TIMESHIFT_DEV_BUILD
   if (!REXCVAR_GET(renut_guest_profiler)) return;
   static guest_profiler::WindowData s_snap{};
   mutexLock(&guest_profiler::g_prof_mtx);
@@ -650,7 +677,7 @@ void FlushGuestProfilerWindow() {
   if (s_snap.ticks == 0u) return;
 
   REXLOG_INFO(
-      "[prof-meta] 300f: ticks={} gcr_busy={} sim_n={} draw_n={} aud_n={} wrk_busy={} ovf={}/{}/{}/{}",
+      "[prof-meta] win: ticks={} gcr_busy={} sim_n={} draw_n={} aud_n={} wrk_busy={} ovf={}/{}/{}/{}",
       s_snap.ticks, s_snap.gcr_busy, s_snap.sim_n, s_snap.draw_n, s_snap.aud_n, s_snap.wrk_busy,
       s_snap.sim_lr.overflow, s_snap.sim_ctr.overflow, s_snap.draw_lr.overflow, s_snap.aud_lr.overflow);
 
@@ -715,6 +742,7 @@ void NativeSwap(PPCContext& ctx, uint8_t* base) {
   const uint32_t parameters_va = ctx.r5.u32;
   (void)parameters_va;
   const bool is_owned = Owned(device_va);
+#if TIMESHIFT_DEV_BUILD
   static std::atomic<uint64_t> s_swap_entry_count{0};
   const uint64_t entry_num = ++s_swap_entry_count;
   if (entry_num == 1 || entry_num % 60 == 0) {
@@ -722,6 +750,7 @@ void NativeSwap(PPCContext& ctx, uint8_t* base) {
                 entry_num, device_va, front_buffer_va, is_owned);
     std::fflush(stdout);
   }
+#endif
 
   try {
     if (!is_owned) {
@@ -729,19 +758,25 @@ void NativeSwap(PPCContext& ctx, uint8_t* base) {
       return;
     }
 
+#if TIMESHIFT_DETAILED_TELEMETRY
     const uint64_t t_swap_start = timeshift::telemetry::NowTicks();
+#endif
 #if defined(__SWITCH__)
+#if TIMESHIFT_DEV_BUILD
     struct WatchdogSwapStageGuard {
       ~WatchdogSwapStageGuard() { rex_watchdog_set_draw_stage(0u); }
     } wd_swap_guard;
     rex_watchdog_set_draw_stage(1u);
+#endif
     if (timeshift::telemetry::t_thread_role == 5) {
       timeshift::telemetry::t_thread_role = 1;
     }
+#if TIMESHIFT_DEV_BUILD
     if (timeshift::telemetry::t_thread_role == 1 && guest_profiler::g_tid_draw.load(std::memory_order_relaxed) == 0u) {
       guest_profiler::g_tid_draw.store(guest_profiler::SafeGuestThreadId(), std::memory_order_relaxed);
     }
     guest_profiler::EnsureStarted();
+#endif
     if (!g_thread_core_pinned) {
       Result rc_prio = 0;
       int32_t actual_core = -1;
@@ -750,8 +785,10 @@ void NativeSwap(PPCContext& ctx, uint8_t* base) {
       REXLOG_INFO("[cpu-pin] swap thread pinned ideal=0 mask=0x{:X} (allowed=0x{:X}) cur_core={} rc=0x{:X} prio=0x24 rc=0x{:X}",
                   applied_mask, QueryAllowedCoreMask(), actual_core, uint32_t(rc_mask), uint32_t(rc_prio));
     }
+#if TIMESHIFT_DETAILED_TELEMETRY
     timeshift::telemetry::AccountThreadCpuTicks(timeshift::telemetry::t_thread_role);
     timeshift::telemetry::g_game_core_mask.fetch_or(1u << svcGetCurrentProcessorNumber(), std::memory_order_relaxed);
+#endif
 #endif
 
     auto& registry = DeviceRegistryRuntime();
@@ -786,27 +823,17 @@ void NativeSwap(PPCContext& ctx, uint8_t* base) {
     // Increment CPU swap counter at offset 16544
     const uint32_t swap_count_val = Word(dev_span, swap_count) + 1;
     Put(dev_span, swap_count, swap_count_val);
-#if defined(__SWITCH__)
+#if defined(__SWITCH__) && TIMESHIFT_DEV_BUILD
     rex_watchdog_note_swap(swap_count_val);
 #endif
 
     // 3. Process display gamma ramp at offset 14988 (768 big-endian 16-bit words = 1536 bytes)
-    const uint8_t* gamma_ptr = dev_span.data() + gamma_ramp;
-    bool gamma_nonzero = false;
-    for (size_t i = 0; i < 1536; ++i) {
-      if (gamma_ptr[i] != 0) {
-        gamma_nonzero = true;
-        break;
-      }
-    }
-    if (gamma_nonzero) {
-      renut::gpu::Video::SetGammaRamp(gamma_ptr);
-    }
+    renut::gpu::Video::SetGammaRamp(dev_span.data() + gamma_ramp);
 
     // 4. Real GPU frame backpressure:
     // If too many frames are queued ahead of presentation, wait on fence progress.
     if (swap_count_val > Word(dev_span, kPresentRetiredCount) + kMaxFramesInFlight) {
-#if defined(__SWITCH__)
+#if defined(__SWITCH__) && TIMESHIFT_DEV_BUILD
       rex_watchdog_set_draw_stage(2u);
 #endif
       timeshift::telemetry::FenceWaitScope wait_scope;
@@ -821,7 +848,7 @@ void NativeSwap(PPCContext& ctx, uint8_t* base) {
     // 5. Queue presentation to render thread.
     // Frontbuffer Resolve was already queued by sub_8264C8E8 before Swap.
     // The render thread executes FIFO, so Resolve always completes before Present.
-#if defined(__SWITCH__)
+#if defined(__SWITCH__) && TIMESHIFT_DEV_BUILD
     rex_watchdog_set_draw_stage(3u);
 #endif
     const uint64_t swap_ordinal = swap_count_val;
@@ -841,20 +868,20 @@ void NativeSwap(PPCContext& ctx, uint8_t* base) {
         LatchResolutionScaleLocked();
       }
 
-#if defined(__SWITCH__)
+#if defined(__SWITCH__) && TIMESHIFT_DEV_BUILD
       rex_watchdog_set_render_stage(2u);
 #endif
       Video::NotePresentingSwap(swap_ordinal);
       Video::Present(image.texture ? &image : nullptr);
 
-#if defined(__SWITCH__)
+#if defined(__SWITCH__) && TIMESHIFT_DEV_BUILD
       rex_watchdog_set_render_stage(5u);
 #endif
       {
         std::lock_guard lock(State().mutex);
         ::renut::gpu::SyncPipelineListLocked();
       }
-#if defined(__SWITCH__)
+#if defined(__SWITCH__) && TIMESHIFT_DEV_BUILD
       rex_watchdog_set_render_stage(6u);
 #endif
       ::renut::gpu::MaybeReportMemory();
@@ -864,7 +891,7 @@ void NativeSwap(PPCContext& ctx, uint8_t* base) {
         auto& retired = *reinterpret_cast<be_u32*>(dev + kPresentRetiredCount);
         retired = uint32_t(swap_ordinal);
       }
-#if defined(__SWITCH__)
+#if defined(__SWITCH__) && TIMESHIFT_DEV_BUILD
       rex_watchdog_set_render_stage(1u);
 #endif
     });
@@ -872,6 +899,7 @@ void NativeSwap(PPCContext& ctx, uint8_t* base) {
     // 6. Run ready guest callbacks after queueing frame
     registry.Memory().RunCallbacks();
 
+#if TIMESHIFT_DEV_BUILD
     const uint64_t call_idx = g_swap_calls.fetch_add(1, std::memory_order_relaxed) + 1;
     if (call_idx == 1 || call_idx % 60 == 0) {
       const uint32_t retired = Word(dev_span, kPresentRetiredCount);
@@ -879,7 +907,9 @@ void NativeSwap(PPCContext& ctx, uint8_t* base) {
                   call_idx, swap_count_val, retired, swap_count_val - retired);
       std::fflush(stdout);
     }
+#endif
 
+#if TIMESHIFT_DETAILED_TELEMETRY
     const uint64_t t_swap_end = timeshift::telemetry::NowTicks();
     if (t_swap_end > t_swap_start) {
       timeshift::telemetry::g_ticks_swap.fetch_add(t_swap_end - t_swap_start, std::memory_order_relaxed);
@@ -889,9 +919,11 @@ void NativeSwap(PPCContext& ctx, uint8_t* base) {
     if (prev_swap_end != 0 && t_swap_end > prev_swap_end) {
       timeshift::telemetry::g_ticks_game_frame.fetch_add(t_swap_end - prev_swap_end, std::memory_order_relaxed);
     }
-    if (entry_num % 300 == 0) {
+    static std::atomic<uint64_t> s_heap_summary_win{0};
+    if ((++s_heap_summary_win % 300u) == 0u) {
       o1_guest_heap::LogWindowSummary();
     }
+#endif
 
     ctx.r3.u64 = 0;  // S_OK
   } catch (const std::exception& e) {
@@ -964,14 +996,18 @@ REX_EXTERN(sub_82145740) {
     ideal_core = 1;
     core_mask = 0x3u;
     prio = 0x24;
+#if TIMESHIFT_DEV_BUILD
     guest_profiler::g_tid_sim.store(guest_profiler::SafeGuestThreadId(), std::memory_order_relaxed);
+#endif
   } else if (caller_lr == 0x82264AC8u && guest_hw == 3u) {
     // Dedicated Saber3D 3D scene & draw submission thread (TID 09): Core 0 primary, spillover Core 1.
     role = 1;
     ideal_core = 0;
     core_mask = 0x3u;
     prio = 0x24;
+#if TIMESHIFT_DEV_BUILD
     guest_profiler::g_tid_draw.store(guest_profiler::SafeGuestThreadId(), std::memory_order_relaxed);
+#endif
   } else if (caller_lr == 0x82264AC8u) {
     // Parallel Saber3D workers: prefer Core 1 headroom, allow 0..2, below main/draw/render/audio.
     role = 2;
@@ -990,7 +1026,9 @@ REX_EXTERN(sub_82145740) {
   int32_t actual_core = -1;
   uint32_t applied_mask = 0;
   const Result rc_mask = PinCurrentThread(ideal_core, core_mask, prio, &rc_prio, &actual_core, &applied_mask);
+#if TIMESHIFT_DETAILED_TELEMETRY
   timeshift::telemetry::g_game_core_mask.fetch_or(1u << svcGetCurrentProcessorNumber(), std::memory_order_relaxed);
+#endif
   static std::atomic<uint32_t> s_worker_pin_logs{0};
   if (s_worker_pin_logs.fetch_add(1, std::memory_order_relaxed) < 20u) {
     REXLOG_INFO("[cpu-pin] worker lr=0x{:08X} hw={} role={} pinned ideal={} applied_mask=0x{:X} (allowed=0x{:X}) cur_core={} rc=0x{:X} prio=0x{:X} rc=0x{:X}",
@@ -1018,6 +1056,7 @@ REX_EXTERN(sub_821455E8) {
                   applied_mask, QueryAllowedCoreMask(), actual_core, uint32_t(rc_mask), uint32_t(rc_prio));
     }
   }
+#if TIMESHIFT_DETAILED_TELEMETRY
   timeshift::telemetry::AccountThreadCpuTicks(timeshift::telemetry::t_thread_role);
   static thread_local uint32_t s_wait_probe = 0;
   const uint32_t probe = s_wait_probe++;
@@ -1025,11 +1064,12 @@ REX_EXTERN(sub_821455E8) {
     timeshift::telemetry::g_game_core_mask.fetch_or(1u << svcGetCurrentProcessorNumber(), std::memory_order_relaxed);
   }
 #endif
+#endif
 }
 
 namespace {
 inline void LockFreeInterlockedAdd32(PPCContext& ctx, uint8_t* base, int32_t delta) {
-#if defined(__SWITCH__)
+#if defined(__SWITCH__) && TIMESHIFT_DETAILED_TELEMETRY
   static thread_local uint32_t s_sim_probe = 0;
   if (timeshift::telemetry::t_thread_role == 0 && (++s_sim_probe & 1023u) == 0u) {
     timeshift::telemetry::AccountThreadCpuTicks(0);
@@ -1145,9 +1185,11 @@ REX_EXTERN(sub_8287F678) {
       }
     }
     const bool is_fmod_mixer = (std::strncmp(name, "FMOD mixer", 10) == 0);
+#if TIMESHIFT_DEV_BUILD
     if (is_fmod_mixer) {
       guest_profiler::g_tid_fmod_mixer.store(guest_profiler::SafeGuestThreadId(), std::memory_order_relaxed);
     }
+#endif
     const int32_t ideal_core = is_fmod_mixer ? 2 : 1;
     const uint32_t core_mask = is_fmod_mixer ? 0x4u : 0x6u;
     const int32_t prio = is_fmod_mixer ? 0x22 : 0x26;
@@ -1179,7 +1221,7 @@ REX_EXTERN(sub_82B08E80) {
 
 namespace timeshift::telemetry {
 void AccountThreadCpuTicks(int role) {
-#if defined(__SWITCH__)
+#if defined(__SWITCH__) && TIMESHIFT_DETAILED_TELEMETRY
   if (role < 0 || role >= 6) return;
   u64 now_ticks = 0;
   Result rc = svcGetInfo(&now_ticks, InfoType_ThreadTickCount, CUR_THREAD_HANDLE, TickCountInfo_Total);
@@ -1239,7 +1281,7 @@ inline void StoreBeU64(uint8_t* p, uint64_t v) noexcept {
 }
 
 inline void MaybeAccountAudioTicks(uint32_t mask) noexcept {
-#if defined(__SWITCH__)
+#if defined(__SWITCH__) && TIMESHIFT_DETAILED_TELEMETRY
   static thread_local uint32_t s_aud_probe = 0;
   if (timeshift::telemetry::t_thread_role == 4 && (++s_aud_probe & mask) == 0u) {
     timeshift::telemetry::AccountThreadCpuTicks(4);
@@ -1251,6 +1293,30 @@ inline void MaybeAccountAudioTicks(uint32_t mask) noexcept {
 
 inline const uint8_t* GuestReadPtr(const uint8_t* base, uint32_t ea) noexcept {
   return base + ea + CrtPhysOff(ea);
+}
+
+#if defined(__aarch64__) || defined(SIMDE_ENABLE_NATIVE_ALIASES)
+inline float32x4_t LoadBeF32x4(const uint8_t* p) noexcept {
+  return vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(p)));
+}
+
+inline void StoreBeF32x4(uint8_t* p, float32x4_t v) noexcept {
+  vst1q_u8(p, vrev32q_u8(vreinterpretq_u8_f32(v)));
+}
+
+inline float Dot3Be(float32x4_t a, float dx, float dy, float dz) noexcept {
+  return vgetq_lane_f32(a, 0) * dx + vgetq_lane_f32(a, 1) * dy + vgetq_lane_f32(a, 2) * dz;
+}
+#endif
+
+inline PPCFunc* FastResolveGuestFunc(uint8_t* base, uint32_t target) noexcept {
+  const uint32_t off = target - 0x82140000u;
+  if (off < (0x9D5794u + 0x10000u) && (off & 3u) == 0u) {
+    if (PPCFunc* fn = *reinterpret_cast<PPCFunc* const*>(base + 0x82E10000ull + (uint64_t(off) * 2ull))) {
+      return fn;
+    }
+  }
+  return rex::runtime::ResolveIndirectFunction(target);
 }
 
 template <bool Linear>
@@ -1490,8 +1556,21 @@ REX_EXTERN(sub_828DFCC0) {
     if (outfmt == 5 && infmt == 5) {
       if (vol == 1.0f) {
         if (out_va != in_va) std::memmove(out, in, size_t(length) * 4u);
+      } else if (out_va > in_va && out_va < in_va + uint32_t(length) * 4u) {
+        for (int32_t i = length - 1; i >= 0; --i) {
+          StoreBeF32(out + ptrdiff_t(i) * 4, LoadBeF32(in + ptrdiff_t(i) * 4) * vol);
+        }
       } else {
-        for (int32_t i = 0; i < length; ++i) {
+        int32_t i = 0;
+#if defined(__aarch64__) || defined(SIMDE_ENABLE_NATIVE_ALIASES)
+        if (out_va <= in_va || out_va >= in_va + uint32_t(length) * 4u) {
+          const float32x4_t vvol = vdupq_n_f32(vol);
+          for (; i + 4 <= length; i += 4) {
+            StoreBeF32x4(out + ptrdiff_t(i) * 4, vmulq_f32(LoadBeF32x4(in + ptrdiff_t(i) * 4), vvol));
+          }
+        }
+#endif
+        for (; i < length; ++i) {
           StoreBeF32(out + ptrdiff_t(i) * 4, LoadBeF32(in + ptrdiff_t(i) * 4) * vol);
         }
       }
@@ -1500,10 +1579,37 @@ REX_EXTERN(sub_828DFCC0) {
     }
     if (outfmt == 2 && infmt == 5) {
       const float scale = vol * 32768.0f;
-      for (int32_t i = 0; i < length; ++i) {
-        const float x = LoadBeF32(in + ptrdiff_t(i) * 4) * scale;
-        const int32_t q = !(x > -32768.0f) ? -32768 : (x >= 32767.0f) ? 32767 : static_cast<int32_t>(x);
-        StoreBeS16(out + ptrdiff_t(i) * 2, static_cast<int16_t>(q));
+      if (out_va > in_va && out_va < in_va + uint32_t(length) * 4u) {
+        std::vector<int16_t> tmp(static_cast<size_t>(length));
+        for (int32_t i = 0; i < length; ++i) {
+          const float x = LoadBeF32(in + ptrdiff_t(i) * 4) * scale;
+          const int32_t q = !(x > -32768.0f) ? -32768 : (x >= 32767.0f) ? 32767 : static_cast<int32_t>(x);
+          tmp[static_cast<size_t>(i)] = static_cast<int16_t>(q);
+        }
+        for (int32_t i = 0; i < length; ++i) {
+          StoreBeS16(out + ptrdiff_t(i) * 2, tmp[static_cast<size_t>(i)]);
+        }
+      } else {
+        int32_t i = 0;
+#if defined(__aarch64__) || defined(SIMDE_ENABLE_NATIVE_ALIASES)
+        if (out_va <= in_va || out_va >= in_va + uint32_t(length) * 4u) {
+          const float32x4_t vscale = vdupq_n_f32(scale);
+          const float32x4_t vmin = vdupq_n_f32(-32768.0f);
+          const float32x4_t vmax = vdupq_n_f32(32767.0f);
+          for (; i + 4 <= length; i += 4) {
+            const float32x4_t x = vmulq_f32(LoadBeF32x4(in + ptrdiff_t(i) * 4), vscale);
+            const uint32x4_t ok_lo = vcgtq_f32(x, vmin);
+            const float32x4_t clamped = vminq_f32(vbslq_f32(ok_lo, x, vmin), vmax);
+            const int16x4_t q16 = vmovn_s32(vcvtq_s32_f32(clamped));
+            vst1_u8(out + ptrdiff_t(i) * 2, vrev16_u8(vreinterpret_u8_s16(q16)));
+          }
+        }
+#endif
+        for (; i < length; ++i) {
+          const float x = LoadBeF32(in + ptrdiff_t(i) * 4) * scale;
+          const int32_t q = !(x > -32768.0f) ? -32768 : (x >= 32767.0f) ? 32767 : static_cast<int32_t>(x);
+          StoreBeS16(out + ptrdiff_t(i) * 2, static_cast<int16_t>(q));
+        }
       }
       ctx.r3.u64 = 0u;
       return;
@@ -1515,7 +1621,18 @@ REX_EXTERN(sub_828DFCC0) {
           StoreBeF32(out + ptrdiff_t(i) * 4, static_cast<float>(LoadBeS16(in + ptrdiff_t(i) * 2)) * scale);
         }
       } else {
-        for (int32_t i = 0; i < length; ++i) {
+        int32_t i = 0;
+#if defined(__aarch64__) || defined(SIMDE_ENABLE_NATIVE_ALIASES)
+        if (out_va + uint32_t(length) * 4u <= in_va || in_va + uint32_t(length) * 2u <= out_va) {
+          const float32x4_t vscale = vdupq_n_f32(scale);
+          for (; i + 4 <= length; i += 4) {
+            const int16x4_t s16 = vreinterpret_s16_u8(vrev16_u8(vld1_u8(in + ptrdiff_t(i) * 2)));
+            const float32x4_t f = vmulq_f32(vcvtq_f32_s32(vmovl_s16(s16)), vscale);
+            StoreBeF32x4(out + ptrdiff_t(i) * 4, f);
+          }
+        }
+#endif
+        for (; i < length; ++i) {
           StoreBeF32(out + ptrdiff_t(i) * 4, static_cast<float>(LoadBeS16(in + ptrdiff_t(i) * 2)) * scale);
         }
       }
@@ -1530,7 +1647,23 @@ namespace {
 
 inline void FmodMixMonoTo2(uint8_t* out, const uint8_t* in, uint32_t length, float v0, float v1) noexcept {
   if (v0 == 0.0f && v1 == 0.0f) return;
-  for (uint32_t i = 0; i < length; ++i) {
+  uint32_t i = 0;
+#if defined(__aarch64__) || defined(SIMDE_ENABLE_NATIVE_ALIASES)
+  if (v0 != 0.0f && v1 != 0.0f &&
+      (out + size_t(length) * 8u <= in || in + size_t(length) * 4u <= out)) {
+    const float32x4_t vv0 = vdupq_n_f32(v0);
+    const float32x4_t vv1 = vdupq_n_f32(v1);
+    for (; i + 4u <= length; i += 4u) {
+      const float32x4_t s = LoadBeF32x4(in + size_t(i) * 4u);
+      const float32x4_t s0 = vmulq_f32(s, vv0);
+      const float32x4_t s1 = vmulq_f32(s, vv1);
+      uint8_t* dst = out + size_t(i) * 8u;
+      StoreBeF32x4(dst, vaddq_f32(LoadBeF32x4(dst), vzip1q_f32(s0, s1)));
+      StoreBeF32x4(dst + 16u, vaddq_f32(LoadBeF32x4(dst + 16u), vzip2q_f32(s0, s1)));
+    }
+  }
+#endif
+  for (; i < length; ++i) {
     const float s = LoadBeF32(in + size_t(i) * 4u);
     uint8_t* dst = out + size_t(i) * 8u;
     if (v0 != 0.0f) StoreBeF32(dst, LoadBeF32(dst) + s * v0);
@@ -1540,7 +1673,20 @@ inline void FmodMixMonoTo2(uint8_t* out, const uint8_t* in, uint32_t length, flo
 
 inline void FmodMix2To2Diag(uint8_t* out, const uint8_t* in, uint32_t length, float v0, float v1) noexcept {
   if (v0 == 0.0f && v1 == 0.0f) return;
-  for (uint32_t i = 0; i < length; ++i) {
+  uint32_t i = 0;
+#if defined(__aarch64__) || defined(SIMDE_ENABLE_NATIVE_ALIASES)
+  if (v0 != 0.0f && v1 != 0.0f &&
+      (out <= in || out >= in + size_t(length) * 8u)) {
+    const float g_arr[4] = {v0, v1, v0, v1};
+    const float32x4_t vg = vld1q_f32(g_arr);
+    for (; i + 2u <= length; i += 2u) {
+      const uint8_t* src = in + size_t(i) * 8u;
+      uint8_t* dst = out + size_t(i) * 8u;
+      StoreBeF32x4(dst, vaddq_f32(LoadBeF32x4(dst), vmulq_f32(LoadBeF32x4(src), vg)));
+    }
+  }
+#endif
+  for (; i < length; ++i) {
     const uint8_t* src = in + size_t(i) * 8u;
     uint8_t* dst = out + size_t(i) * 8u;
     if (v0 != 0.0f) StoreBeF32(dst, LoadBeF32(dst) + LoadBeF32(src) * v0);
@@ -1549,6 +1695,23 @@ inline void FmodMix2To2Diag(uint8_t* out, const uint8_t* in, uint32_t length, fl
 }
 
 inline void FmodMixMonoTo6(uint8_t* out, const uint8_t* in, uint32_t length, const float g[6]) noexcept {
+#if defined(__aarch64__) || defined(SIMDE_ENABLE_NATIVE_ALIASES)
+  if (g[0] != 0.0f && g[1] != 0.0f && g[2] != 0.0f && g[3] != 0.0f &&
+      (out + size_t(length) * 24u <= in || in + size_t(length) * 4u <= out)) {
+    const float32x4_t vg03 = vld1q_f32(g);
+    const bool a4 = (g[4] != 0.0f);
+    const bool a5 = (g[5] != 0.0f);
+    const float g4 = g[4], g5 = g[5];
+    for (uint32_t i = 0; i < length; ++i) {
+      const float s = LoadBeF32(in + size_t(i) * 4u);
+      uint8_t* dst = out + size_t(i) * 24u;
+      StoreBeF32x4(dst, vaddq_f32(LoadBeF32x4(dst), vmulq_f32(vdupq_n_f32(s), vg03)));
+      if (a4) StoreBeF32(dst + 16u, LoadBeF32(dst + 16u) + s * g4);
+      if (a5) StoreBeF32(dst + 20u, LoadBeF32(dst + 20u) + s * g5);
+    }
+    return;
+  }
+#endif
   uint32_t active[6];
   uint32_t n = 0;
   for (uint32_t c = 0; c < 6u; ++c) {
@@ -1567,6 +1730,23 @@ inline void FmodMixMonoTo6(uint8_t* out, const uint8_t* in, uint32_t length, con
 }
 
 inline void FmodMix6To6Diag(uint8_t* out, const uint8_t* in, uint32_t length, const float g[6]) noexcept {
+#if defined(__aarch64__) || defined(SIMDE_ENABLE_NATIVE_ALIASES)
+  if (g[0] != 0.0f && g[1] != 0.0f && g[2] != 0.0f && g[3] != 0.0f &&
+      (out <= in || out >= in + size_t(length) * 24u)) {
+    const float32x4_t vg03 = vld1q_f32(g);
+    const bool a4 = (g[4] != 0.0f);
+    const bool a5 = (g[5] != 0.0f);
+    const float g4 = g[4], g5 = g[5];
+    for (uint32_t i = 0; i < length; ++i) {
+      const uint8_t* src = in + size_t(i) * 24u;
+      uint8_t* dst = out + size_t(i) * 24u;
+      StoreBeF32x4(dst, vaddq_f32(LoadBeF32x4(dst), vmulq_f32(LoadBeF32x4(src), vg03)));
+      if (a4) StoreBeF32(dst + 16u, LoadBeF32(dst + 16u) + LoadBeF32(src + 16u) * g4);
+      if (a5) StoreBeF32(dst + 20u, LoadBeF32(dst + 20u) + LoadBeF32(src + 20u) * g5);
+    }
+    return;
+  }
+#endif
   uint32_t active[6];
   uint32_t n = 0;
   for (uint32_t c = 0; c < 6u; ++c) {
@@ -1792,9 +1972,24 @@ REX_EXTERN(sub_828C6470) {
       if (in_va != out_va) {
         std::memmove(out, base + in_va + CrtPhysOff(in_va), size_t(total * 4u));
       }
+    } else if (out_va > in_va && out_va < in_va + total * 4u) {
+      const uint8_t* in = base + in_va + CrtPhysOff(in_va);
+      for (uint64_t j = total; j > 0u; --j) {
+        const uint64_t idx = j - 1u;
+        StoreBeF32(out + size_t(idx) * 4u, LoadBeF32(in + size_t(idx) * 4u) * dry_gain);
+      }
     } else {
       const uint8_t* in = base + in_va + CrtPhysOff(in_va);
-      for (uint64_t i = 0; i < total; ++i) {
+      uint64_t i = 0;
+#if defined(__aarch64__) || defined(SIMDE_ENABLE_NATIVE_ALIASES)
+      if (out_va <= in_va || out_va >= in_va + total * 4u) {
+        const float32x4_t vgain = vdupq_n_f32(dry_gain);
+        for (; i + 4u <= total; i += 4u) {
+          StoreBeF32x4(out + size_t(i) * 4u, vmulq_f32(LoadBeF32x4(in + size_t(i) * 4u), vgain));
+        }
+      }
+#endif
+      for (; i < total; ++i) {
         StoreBeF32(out + size_t(i) * 4u, LoadBeF32(in + size_t(i) * 4u) * dry_gain);
       }
     }
@@ -2078,7 +2273,7 @@ inline bool TryFastEnterSaberCs(uint8_t* base, uint32_t cs_va) noexcept {
   }
 
   constexpr uint32_t kBeOne = __builtin_bswap32(1u);
-  for (int spin = 0; spin < 16; ++spin) {
+  for (int spin = 0; spin < 64; ++spin) {
     int32_t expected = -1;
     if (__atomic_compare_exchange_n(lock_ptr, &expected, 0, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
       __atomic_store_n(own_ptr, cur_be, __ATOMIC_RELAXED);
@@ -2087,7 +2282,7 @@ inline bool TryFastEnterSaberCs(uint8_t* base, uint32_t cs_va) noexcept {
       return true;
     }
 #if defined(__aarch64__)
-    if (spin < 15) __asm__ __volatile__("yield" ::: "memory");
+    if (spin < 63) __asm__ __volatile__("yield" ::: "memory");
 #endif
   }
   return false;
@@ -2152,20 +2347,6 @@ inline void FastLeaveSaberCsOrImp(PPCContext& ctx, uint8_t* base, uint32_t cs_va
     __imp__sub_82144E08(ctx, base);
   }
 }
-
-#if defined(__aarch64__)
-inline float32x4_t LoadBeF32x4(const uint8_t* p) noexcept {
-  return vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(p)));
-}
-
-inline void StoreBeF32x4(uint8_t* p, float32x4_t v) noexcept {
-  vst1q_u8(p, vrev32q_u8(vreinterpretq_u8_f32(v)));
-}
-
-inline float Dot3Be(float32x4_t a, float dx, float dy, float dz) noexcept {
-  return vgetq_lane_f32(a, 0) * dx + vgetq_lane_f32(a, 1) * dy + vgetq_lane_f32(a, 2) * dz;
-}
-#endif
 
 }  // namespace
 
@@ -2899,7 +3080,7 @@ REX_EXTERN(sub_82290748) {
         if (vfn == 0x8223A010u) {
           type_mask = LoadBeU64(GuestReadPtr(base, 0x82C412E4u));
         } else {
-          PPCFunc* fn = rex::runtime::ResolveIndirectFunction(vfn);
+          PPCFunc* fn = FastResolveGuestFunc(base, vfn);
           ctx.r3.u64 = scratch_type_va;
           ctx.r4.u64 = obj120;
           ctx.ctr.u64 = vfn;
@@ -2946,7 +3127,7 @@ REX_EXTERN(sub_82290748) {
           const uint32_t zobj = elem_va + 160u;
           const uint32_t zvtbl = LoadBeU32(GuestReadPtr(base, zobj));
           const uint32_t zvfn = LoadBeU32(GuestReadPtr(base, zvtbl + 12u));
-          PPCFunc* fn = rex::runtime::ResolveIndirectFunction(zvfn);
+          PPCFunc* fn = FastResolveGuestFunc(base, zvfn);
           ctx.r3.u64 = zobj;
           ctx.r4.u64 = scratch_pos_va;
           ctx.r5.u64 = 0u;
@@ -3077,6 +3258,253 @@ REX_EXTERN(sub_82290748) {
     sub_821E1210(ctx, base);
   }
 
+  ctx.r1.u32 = orig_r1;
+  ctx.lr = orig_lr;
+}
+
+// Stage 8D native overrides: top Prologue SIM hotspots
+REX_EXTERN(sub_8233BD90) {
+  const uint32_t obj_va = ctx.r3.u32;
+  if ((LoadBeU32(GuestReadPtr(base, 0x82C2F644u)) & 0x400000u) != 0u) {
+    ctx.r3.u64 = (LoadBeU32(GuestReadPtr(base, obj_va + 152u)) >> 6) & 1u;
+    return;
+  }
+  const uint32_t g_b = LoadBeU32(GuestReadPtr(base, 0x82C2F63Cu));
+  const uint32_t flags = LoadBeU32(GuestReadPtr(base, obj_va + 152u));
+  if ((g_b & 1u) != 0u) {
+    ctx.r3.u64 = (flags >> 5) & 1u;
+    return;
+  }
+  if ((g_b & 2u) != 0u) {
+    ctx.r3.u64 = (flags >> 4) & 1u;
+    return;
+  }
+  ctx.r3.u64 = ((flags & 0x70u) != 0u) ? 1u : 0u;
+}
+
+REX_EXTERN(sub_822EA278) {
+  const uint32_t obj_va = ctx.r3.u32;
+  const uint32_t subobj_va = LoadBeU32(GuestReadPtr(base, obj_va + 476u));
+  if (GuestReadPtr(base, subobj_va + 24u)[0] == 0u) {
+    ctx.r3.u64 = 0u;
+    return;
+  }
+  const uint8_t* p28 = GuestReadPtr(base, subobj_va + 28u);
+  const uint8_t flag28 = p28[0];
+  const uint32_t ptr32 = LoadBeU32(p28 + 4u);
+  if (flag28 != 0u) {
+    if (ptr32 == 0u || LoadBeU32(GuestReadPtr(base, ptr32)) == 0u) {
+      ctx.r3.u64 = 0u;
+      return;
+    }
+  }
+  const uint32_t s1 = LoadBeU32(GuestReadPtr(base, obj_va + 552u));
+  if ((LoadBeU32(GuestReadPtr(base, s1 + 4u)) & 1u) != 0u) {
+    ctx.r3.u64 = 0u;
+    return;
+  }
+  const uint32_t other_va = (ptr32 != 0u) ? LoadBeU32(GuestReadPtr(base, ptr32)) : 0u;
+  if (other_va != 0u) {
+    const uint32_t s2 = LoadBeU32(GuestReadPtr(base, other_va + 552u));
+    if ((LoadBeU32(GuestReadPtr(base, s2 + 4u)) & 1u) != 0u) {
+      ctx.r3.u64 = 0u;
+      return;
+    }
+  }
+  ctx.r3.u64 = 1u;
+}
+
+REX_EXTERN(sub_821EFB10) {
+  const uint32_t target_va = ctx.r4.u32;
+  const uint32_t msg_id = ctx.r5.u32;
+  const uint32_t arg6 = ctx.r6.u32;
+  const uint32_t arg7 = ctx.r7.u32;
+  const uint32_t f12 = LoadBeU32(GuestReadPtr(base, target_va + 12u));
+  if (int32_t(msg_id) == 1 && (f12 & 1u) != 0u) return;
+  if ((f12 & 0x10u) != 0u) return;
+  if ((f12 & 0x8u) != 0u && int32_t(msg_id) != 2 && int32_t(msg_id) != 4) return;
+
+  StoreBeU32(GuestWritePtr(base, 0x82C2E230u), msg_id);
+  StoreBeU32(GuestWritePtr(base, 0x82C2E234u), target_va);
+  StoreBeU32(GuestWritePtr(base, 0x82C2E238u), arg7);
+  StoreBeU32(GuestWritePtr(base, 0x82C2E23Cu), arg6);
+  if (int32_t(msg_id) == 1) {
+    StoreBeU32(GuestWritePtr(base, target_va + 12u), f12 | 1u);
+  } else if (int32_t(msg_id) == 2) {
+    StoreBeU32(GuestWritePtr(base, target_va + 12u), f12 | 2u);
+  }
+
+  const uint64_t orig_lr = ctx.lr;
+  const uint32_t orig_r1 = ctx.r1.u32;
+  const uint32_t frame_r1 = orig_r1 - 160u;
+  StoreBeU32(GuestWritePtr(base, frame_r1), orig_r1);
+  ctx.r1.u32 = frame_r1;
+  auto call_slot = [&](uint32_t vtbl_off, uint32_t ret_lr) -> int32_t {
+    const uint32_t vtbl = LoadBeU32(GuestReadPtr(base, target_va));
+    const uint32_t vfn = LoadBeU32(GuestReadPtr(base, vtbl + vtbl_off));
+    PPCFunc* fn = FastResolveGuestFunc(base, vfn);
+    ctx.r3.u64 = target_va;
+    ctx.r4.u64 = msg_id;
+    ctx.r5.u64 = arg6;
+    ctx.r6.u64 = arg7;
+    ctx.ctr.u64 = vfn;
+    ctx.last_indirect_target = vfn;
+    ctx.lr = ret_lr;
+    fn(ctx, base);
+    return ctx.r3.s32;
+  };
+  if (call_slot(8u, 0x821EFBD8u) == 0 && call_slot(4u, 0x821EFC00u) == 0) {
+    (void)call_slot(12u, 0x821EFC28u);
+  }
+  ctx.r1.u32 = orig_r1;
+  ctx.lr = orig_lr;
+}
+
+REX_EXTERN(sub_821F0488) {
+  const uint32_t mgr_va = ctx.r3.u32;
+  const uint32_t msg_id = ctx.r4.u32;
+  const uint32_t arg5 = ctx.r5.u32;
+  const uint32_t arg6 = ctx.r6.u32;
+  if (LoadBeS32(GuestReadPtr(base, mgr_va + 8u)) <= 0) return;
+  const uint32_t head_arr = LoadBeU32(GuestReadPtr(base, mgr_va + 4u));
+  uint32_t cur = LoadBeU32(GuestReadPtr(base, head_arr));
+  if (cur == 0u) return;
+
+  const uint64_t orig_lr = ctx.lr;
+  const uint32_t orig_r1 = ctx.r1.u32;
+  const uint32_t frame_r1 = orig_r1 - 160u;
+  StoreBeU32(GuestWritePtr(base, frame_r1), orig_r1);
+  ctx.r1.u32 = frame_r1;
+  int32_t bucket = 0;
+  while (cur != 0u) {
+    if (LoadBeU32(GuestReadPtr(base, cur + 36u)) == 0u || int32_t(msg_id) == 6) {
+      StoreBeU32(GuestWritePtr(base, 0x82C2E654u), cur);
+      const uint32_t f12 = LoadBeU32(GuestReadPtr(base, cur + 12u));
+      if ((f12 & 2u) == 0u && ((f12 & 8u) == 0u || int32_t(msg_id) == 2 || int32_t(msg_id) == 4)) {
+        ctx.r3.u64 = mgr_va;
+        ctx.r4.u64 = cur;
+        ctx.r5.u64 = msg_id;
+        ctx.r6.u64 = arg5;
+        ctx.r7.u64 = arg6;
+        ctx.lr = 0x821F052Cu;
+        sub_821EFB10(ctx, base);
+      }
+    }
+    const uint32_t next_link = LoadBeU32(GuestReadPtr(base, cur + 8u));
+    cur = next_link ? (next_link - 4u) : 0u;
+    if (cur == 0u) {
+      const int32_t max_buckets = LoadBeS32(GuestReadPtr(base, 0x82C2E660u + 8u)) - 1;
+      if (bucket >= max_buckets) break;
+      ++bucket;
+      const uint32_t b_arr = LoadBeU32(GuestReadPtr(base, 0x82C2E660u + 4u));
+      cur = LoadBeU32(GuestReadPtr(base, b_arr + static_cast<uint32_t>(bucket) * 12u));
+    }
+  }
+  ctx.r1.u32 = orig_r1;
+  ctx.lr = orig_lr;
+}
+
+REX_EXTERN(sub_821FDEF0) {
+  const uint32_t obj_va = ctx.r3.u32;
+  const uint32_t src_va = ctx.r4.u32;
+  const uint32_t bytes = ctx.r5.u32;
+  const uint32_t elem_size = ctx.r6.u32;
+  const uint64_t orig_lr = ctx.lr;
+
+  uint32_t send_va = src_va;
+  const uint32_t flags28 = LoadBeU32(GuestReadPtr(base, obj_va + 28u));
+  if (((flags28 >> 5) & 1u) != 0u && int32_t(elem_size) > 1) {
+    if ((LoadBeU32(GuestReadPtr(base, 0x82C2F338u)) & 1u) == 0u) {
+      __imp__sub_821FDEF0(ctx, base);
+      return;
+    }
+  }
+  const uint32_t orig_r1 = ctx.r1.u32;
+  const uint32_t frame_r1 = orig_r1 - 160u;
+  StoreBeU32(GuestWritePtr(base, frame_r1), orig_r1);
+  ctx.r1.u32 = frame_r1;
+  if (((flags28 >> 5) & 1u) != 0u && int32_t(elem_size) > 1) {
+    ctx.r3.u64 = 0x82C2F32Cu;
+    ctx.r4.u64 = bytes;
+    ctx.lr = 0x821FDF84u;
+    sub_821FDE98(ctx, base);
+
+    const uint32_t scratch_va = LoadBeU32(GuestReadPtr(base, 0x82C2F32Cu));
+    const int32_t count = int32_t(bytes) / int32_t(elem_size);
+    if (count > 0) {
+      const uint8_t* src = GuestReadPtr(base, src_va);
+      uint8_t* dst = GuestWritePtr(base, scratch_va);
+      const size_t n = static_cast<size_t>(count);
+      if (elem_size == 4u) {
+        size_t i = 0u;
+#if defined(__aarch64__)
+        for (; i + 4u <= n; i += 4u) {
+          vst1q_u8(dst + i * 4u, vrev32q_u8(vld1q_u8(src + i * 4u)));
+        }
+#endif
+        for (; i < n; ++i) {
+          uint32_t v = 0u;
+          std::memcpy(&v, src + i * 4u, 4u);
+          v = __builtin_bswap32(v);
+          std::memcpy(dst + i * 4u, &v, 4u);
+        }
+      } else if (elem_size == 2u) {
+        size_t i = 0u;
+#if defined(__aarch64__)
+        for (; i + 8u <= n; i += 8u) {
+          vst1q_u8(dst + i * 2u, vrev16q_u8(vld1q_u8(src + i * 2u)));
+        }
+#endif
+        for (; i < n; ++i) {
+          uint16_t v = 0u;
+          std::memcpy(&v, src + i * 2u, 2u);
+          v = __builtin_bswap16(v);
+          std::memcpy(dst + i * 2u, &v, 2u);
+        }
+      } else if (elem_size == 8u) {
+        size_t i = 0u;
+#if defined(__aarch64__)
+        for (; i + 2u <= n; i += 2u) {
+          vst1q_u8(dst + i * 8u, vrev64q_u8(vld1q_u8(src + i * 8u)));
+        }
+#endif
+        for (; i < n; ++i) {
+          uint64_t v = 0u;
+          std::memcpy(&v, src + i * 8u, 8u);
+          v = __builtin_bswap64(v);
+          std::memcpy(dst + i * 8u, &v, 8u);
+        }
+      } else {
+        const size_t es = static_cast<size_t>(elem_size);
+        for (size_t i = 0u; i < n; ++i) {
+          const uint8_t* sp = src + i * es;
+          uint8_t* dp = dst + i * es;
+          for (size_t k = 0u; k < es; ++k) {
+            dp[k] = sp[es - 1u - k];
+          }
+        }
+      }
+    }
+    send_va = LoadBeU32(GuestReadPtr(base, 0x82C2F32Cu));
+  }
+
+  const uint32_t vtbl = LoadBeU32(GuestReadPtr(base, obj_va));
+  const uint32_t vfn = LoadBeU32(GuestReadPtr(base, vtbl + 32u));
+  PPCFunc* fn = FastResolveGuestFunc(base, vfn);
+  ctx.r3.u64 = obj_va;
+  ctx.r4.u64 = send_va;
+  ctx.r5.u64 = bytes;
+  ctx.ctr.u64 = vfn;
+  ctx.last_indirect_target = vfn;
+  ctx.lr = 0x821FE038u;
+  fn(ctx, base);
+
+  const uint32_t new_pos = LoadBeU32(GuestReadPtr(base, obj_va + 4u)) + bytes;
+  const uint32_t cur_max = LoadBeU32(GuestReadPtr(base, obj_va + 8u));
+  StoreBeU32(GuestWritePtr(base, obj_va + 4u), new_pos);
+  if (new_pos > cur_max) {
+    StoreBeU32(GuestWritePtr(base, obj_va + 8u), new_pos);
+  }
   ctx.r1.u32 = orig_r1;
   ctx.lr = orig_lr;
 }

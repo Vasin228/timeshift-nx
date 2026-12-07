@@ -34,7 +34,11 @@ APP_NACP = BUILD_APP / 'timeshift.nacp'
 APP_ICON = ROOT / 'assets/icon.jpg'
 NRO_TITLE = 'TimeShift'
 NRO_AUTHOR = 'vasin228'
-NRO_VERSION = '1.0.0'
+PART_NUMBER = os.environ.get('TIMESHIFT_PART', '305').strip()
+DEV_BUILD = os.environ.get('TIMESHIFT_DEV_BUILD', '0').strip()
+DETAILED_TELEMETRY = os.environ.get('TIMESHIFT_DETAILED_TELEMETRY', DEV_BUILD).strip()
+DEFAULT_SUFFIX = 'dev' if DEV_BUILD != '0' else 'notel'
+NRO_VERSION = os.environ.get('TIMESHIFT_NRO_VERSION', f'p{PART_NUMBER}-{DEFAULT_SUFFIX}')[:15]
 
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
@@ -43,10 +47,32 @@ def sha256_file(path: Path) -> str:
             h.update(chunk)
     return h.hexdigest()
 
+CORE_NINJA_TARGETS = [
+    'plume/libplume.a',
+    'plume/uam/libuamlib.a',
+    'plume/plume_uam_local',
+    'libts_renut_zstd.a',
+    'libts_renut_smolv.a',
+    'libts_renut_xxhash.a',
+    'timeshift_renut_core',
+    'timeshift_renut_resource_hooks',
+    'timeshift_renut_device_calls',
+    'timeshift_renut_draw_hooks',
+    'timeshift_renut_tiling',
+    'timeshift_renut_sources',
+    'timeshift_renut_lifecycle',
+    'timeshift_renut_sdk_tiling',
+    'timeshift_renut_fence_query',
+    'timeshift_renut_fence_wait',
+    'timeshift_renut_device_cleanup',
+    'timeshift_renut_callback_hooks',
+    'timeshift_renut_presentation_hooks',
+]
+
 def compile_app_units():
-    # Ensure core-switch objects are up to date
+    # Ensure core-switch non-guest objects are up to date (never trigger full 161-chunk guest rebuild).
     print("Checking core-switch build with ninja...")
-    core_res = subprocess.run(['ninja', '-C', str(BUILD_CORE)], capture_output=True, text=True)
+    core_res = subprocess.run(['ninja', '-C', str(BUILD_CORE), *CORE_NINJA_TARGETS], capture_output=True, text=True)
     if core_res.returncode != 0:
         print("Error building core-switch:", file=sys.stderr)
         print(core_res.stderr, file=sys.stderr)
@@ -63,6 +89,9 @@ def compile_app_units():
         '-DFMT_HEADER_ONLY', '-DNX', '-DPLUME_DEKO3D=1', '-DRENUT_RECOMP',
         '-DREXGLUE_PLATFORM_SWITCH=1', '-DSA2_SWITCH_NO_NVK=1',
         '-DSPDLOG_FMT_EXTERNAL', '-DTIMESHIFT_RECOMP', '-DVK_USE_PLATFORM_VI_NN',
+        f'-DTIMESHIFT_DEV_BUILD={DEV_BUILD}',
+        f'-DTIMESHIFT_DETAILED_TELEMETRY={DETAILED_TELEMETRY}',
+        f'-DTIMESHIFT_DEV_VERSION_STR="{NRO_VERSION}"',
         f'-I{ROOT}/upstream/sa2-nx/app/thirdparty/reblue-XenosRecomp/thirdparty/xxHash',
         f'-I{ROOT}/adapter',
         f'-I{ROOT}/upstream/sa2-nx/app/src',
@@ -74,6 +103,7 @@ def compile_app_units():
         f'-I{SDK_SRC}/thirdparty/simde',
         f'-I{SDK_SRC}/thirdparty/fmt/include',
         f'-I{SDK_SRC}/thirdparty/spdlog/include',
+        f'-I{SDK_SRC}/thirdparty/stb',
         f'-I{SDK_SRC}/thirdparty/imgui',
         f'-I{SDK_SRC}/thirdparty/o1heap/o1heap',
         f'-I{ROOT}/upstream/sa2-nx/app/thirdparty/reblue-XenosRecomp/XenosRecomp',
@@ -102,8 +132,15 @@ def compile_app_units():
         (ROOT / 'private/sdk/src/ui/switch/rex_app_switch.cpp', BUILD_APP / 'rex_app_switch.o'),
     ]
 
+    tracked_headers = [
+        Path(__file__),
+        ROOT / 'adapter/perf_breakdown.h',
+        ROOT / 'upstream/sa2-nx/app/thirdparty/plume/plume_deko3d.h',
+    ]
+    newest_header_mtime = max(h.stat().st_mtime for h in tracked_headers if h.exists())
+
     for src, obj in units:
-        if obj.exists() and obj.stat().st_mtime >= src.stat().st_mtime:
+        if obj.exists() and obj.stat().st_mtime >= max(src.stat().st_mtime, newest_header_mtime):
             print(f"Up to date: {obj.name}")
             continue
         extra = ['-O1'] if src.name in ('timeshift_register.cpp', 'timeshift_init.cpp') else []
@@ -114,7 +151,8 @@ def compile_app_units():
             print(f"Error compiling {src}:", file=sys.stderr)
             print(res.stderr, file=sys.stderr)
             sys.exit(1)
-        assert obj.exists(), f"Object {obj} not generated"
+        if not obj.exists():
+            raise AssertionError(f"Object {obj} not generated")
 
 def collect_objects():
     # 1. All 161 guest recomp objects are compiled at -O3 in timeshift_renut_guest_wait
@@ -125,13 +163,16 @@ def collect_objects():
     
     def get_objs_for_target(target: str, expected_count: int):
         entries = [e for e in compile_cmds if f'CMakeFiles/{target}.dir/' in e['command']]
-        assert len(entries) == expected_count, f"{target}: expected {expected_count}, got {len(entries)}"
+        if len(entries) != expected_count:
+            raise AssertionError(f"{target}: expected {expected_count}, got {len(entries)}")
         paths = []
         for e in entries:
             m = re.search(r' -o (\S+) -c ', e['command'])
-            assert m, f"No -o in command: {e['command']}"
+            if not m:
+                raise AssertionError(f"No -o in command: {e['command']}")
             p = Path(e['directory']) / m[1]
-            assert p.exists(), f"Missing object: {p}"
+            if not p.exists():
+                raise AssertionError(f"Missing object: {p}")
             paths.append(p)
         return paths
 
@@ -159,7 +200,8 @@ def collect_objects():
     adapter_objs = []
     for tgt, count in adapter_targets:
         adapter_objs.extend(get_objs_for_target(tgt, count))
-    assert len(adapter_objs) == 24, f"Expected 24 adapter objects, got {len(adapter_objs)}"
+    if len(adapter_objs) != 24:
+        raise AssertionError(f"Expected 24 adapter objects, got {len(adapter_objs)}")
 
     # 5 app objects
     app_objs = [
@@ -178,7 +220,8 @@ def collect_objects():
 
     # 1 uam_local.o object
     uam_local_obj = BUILD_CORE / 'plume/uam_local.o'
-    assert uam_local_obj.exists(), f"Missing {uam_local_obj}"
+    if not uam_local_obj.exists():
+        raise AssertionError(f"Missing {uam_local_obj}")
 
     all_objs = (
         retained_recomp +
@@ -190,12 +233,14 @@ def collect_objects():
         [uam_local_obj]
     )
 
-    # Validate AArch64 ELF on all objects
+    # Validate AArch64 ELF on all objects (fail-closed even under python -O)
     for p in all_objs:
         b = p.read_bytes()
-        assert b[:6] == b'\x7fELF\x02\x01' and struct.unpack_from('<H', b, 18)[0] == 183, f"Not AArch64 ELF: {p}"
+        if b[:6] != b'\x7fELF\x02\x01' or struct.unpack_from('<H', b, 18)[0] != 183:
+            raise AssertionError(f"Not AArch64 ELF: {p}")
 
-    assert len(all_objs) == 220, f"Expected 220 total objects, got {len(all_objs)}"
+    if len(all_objs) != 220:
+        raise AssertionError(f"Expected 220 total objects, got {len(all_objs)}")
     print(f"Collected exactly {len(all_objs)} AArch64 objects:")
     print(f"    0 retained -O2 recomp objects")
     print(f"  161 managed -O3 guest objects")
@@ -293,42 +338,114 @@ def link_candidate(objects):
 
     return elf_path, map_path, nro_path
 
-def audit_candidate(elf_path: Path, nro_path: Path):
+def audit_candidate(elf_path: Path, nro_path: Path, objects_linked: int | None = None):
     print("Auditing symbols in timeshift.elf...")
     res = subprocess.run(
         [str(AARCH64_NM), '--defined-only', str(elf_path)],
         capture_output=True, text=True, check=True
     )
 
-    # 1. Foreign hook check
-    # Check for known foreign SA2 / Banjo symbols
-    foreign_patterns = [
-        r'\b(?:sub_|__imp__sub_|renut_native_sub_)(?:00[0-9A-Fa-f]{6}|02[0-9A-Fa-f]{6})\b',
-    ]
-    all_subs = set(re.findall(r'\b(?:sub_|__imp__sub_|renut_native_sub_)[0-9A-Fa-f]{8}\b', res.stdout))
-    
-    # 26 expected TimeShift hooks
+    strong_subs = set()
+    all_subs = set()
+    for line in res.stdout.splitlines():
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        sym_type, sym_name = parts[1], parts[2]
+        if re.fullmatch(r'(?:sub_|__imp__sub_|renut_native_sub_|__wrap_)[0-9A-Za-z_]+', sym_name):
+            all_subs.add(sym_name)
+            if sym_type == 'T':
+                strong_subs.add(sym_name)
+
+    # Approved manifest of all required strong native TimeShift hooks/overrides
     expected_ts_hooks = {
         'sub_8263F7C8', 'sub_82640FF0', 'sub_8263FB98', 'sub_8264D7C0', # Resource hooks
         'sub_826505F0', 'sub_8264FFD8', 'sub_82650550', 'sub_8264FB38', # Draw hooks
         'sub_82650020', 'sub_8264A810', 'sub_8264C8E8',
+        'sub_8263B308', 'sub_8263BE48', 'sub_8263C858', 'sub_8263C958', # Draw mark hooks
+        'sub_8263CA78', 'sub_8263CD90', 'sub_8263CFF8', 'sub_8263D140',
+        'sub_8263D4A8', 'sub_8263F608', 'sub_8263F8C0', 'sub_82640710',
+        'sub_82649548', 'sub_82652A28', 'sub_82652DB8', 'sub_82653738',
+        'sub_82654730', 'sub_82655AB0', 'sub_82655CC0', 'sub_82655E00',
         'sub_826478E0', 'sub_82647600', 'sub_8264E6F0', 'sub_8264F3B8', 'sub_8264F5D8', # Lifecycle
+        'sub_8264DCF0', # Device cleanup
         'sub_8264B8C0', 'sub_8264BD58', 'sub_8264B750', # Tiling
         'sub_8264F4F0', # Fence query
         'sub_8264ED40', 'sub_82647528', 'sub_82653648', # Fence wait
         'sub_8264F6B8', # Callback hook
         'sub_8264B1A8', 'sub_8264AD00', # Presentation hooks
+        # Native ARM64 / CRT / FMOD / Prologue / spinlock overrides
+        'sub_82144DA0', 'sub_82144E08', 'sub_82144E28', 'sub_82144E48',
+        'sub_821455E8', 'sub_82145740', 'sub_82145820', 'sub_8214ED48',
+        'sub_8214ED50', 'sub_8214ED58', 'sub_8214EEC0', 'sub_8214F008',
+        'sub_82150CE0', 'sub_82151158', 'sub_82151A58', 'sub_82151D58',
+        'sub_8218CA80', 'sub_821EFB10', 'sub_821F0488', 'sub_821F4168',
+        'sub_821FD330', 'sub_821FDEF0', 'sub_82228410', 'sub_82290748',
+        'sub_822EA278', 'sub_8233BD90', 'sub_82401388', 'sub_82401D20',
+        'sub_82422970', 'sub_82424238', 'sub_82430090', 'sub_82436068',
+        'sub_828172A8', 'sub_8281A8E8', 'sub_8281AE38', 'sub_8287F678',
+        'sub_828C05A8', 'sub_828C6470', 'sub_828C80D0', 'sub_828D6248',
+        'sub_828D6328', 'sub_828D6418', 'sub_828D65E0', 'sub_828D7818',
+        'sub_828DA770', 'sub_828DC538', 'sub_828DEE18', 'sub_828DFCC0',
+        'sub_828E0E90', 'sub_828E10C0', 'sub_828E1360', 'sub_828E1800',
+        'sub_828E27E0', 'sub_828E2B48', 'sub_828E2C18', 'sub_828E2D08',
+        'sub_828E3228', 'sub_828E3700', 'sub_828E3D10', 'sub_828E4CD8',
+        'sub_828E5CD0', 'sub_828E5F70', 'sub_828E8360', 'sub_828E8420',
+        'sub_829087E0', 'sub_82908A30', 'sub_82908B38', 'sub_829303D0',
+        'sub_82B08E80',
     }
 
-    # Verify all 26 hooks are defined in the binary
-    for hook in expected_ts_hooks:
-        assert hook in all_subs, f"Missing expected TimeShift hook: {hook}"
-    print(f"Verified all 26 TimeShift hooks present in timeshift.elf")
+    # Verify all expected hooks are defined as strong text symbols ('T'), not weak ('W')
+    missing_or_weak = sorted(h for h in expected_ts_hooks if h not in strong_subs)
+    if missing_or_weak:
+        raise AssertionError(f"Missing or non-strong TimeShift hooks: {missing_or_weak}")
+    print(f"Verified all {len(expected_ts_hooks)} TimeShift hooks present as strong 'T' symbols in timeshift.elf")
 
     # Verify zero foreign SA2/Banjo hooks
-    sa2_banjo_foreign = [s for s in all_subs if s.startswith(('sub_00', 'sub_02', 'renut_native_sub_00', 'renut_native_sub_02'))]
-    assert len(sa2_banjo_foreign) == 0, f"Found foreign hooks: {sa2_banjo_foreign}"
+    sa2_banjo_foreign = sorted(
+        s for s in all_subs
+        if s.startswith(('sub_00', 'sub_02', 'renut_native_sub_00', 'renut_native_sub_02'))
+    )
+    if sa2_banjo_foreign:
+        raise AssertionError(f"Found foreign hooks: {sa2_banjo_foreign}")
     print("Verified 0 foreign title hooks in timeshift.elf")
+
+    # When validating a full build with a linker map, verify --wrap symbols and non-guest origin
+    map_path = elf_path.with_suffix('.map')
+    if objects_linked is not None:
+        wrap_expected = (
+            '__wrap_nvGpuChannelKickoff',
+            '__wrap_nvioctlChannel_SubmitGpfifo',
+            '__wrap___imp__XamInputGetState',
+            '__wrap_sub_82281840',
+            '__wrap_sub_821E1E50',
+            '__wrap_sub_821EFB10',
+            '__wrap_sub_822720D8',
+        )
+        missing_wraps = [w for w in wrap_expected if w not in strong_subs]
+        if missing_wraps:
+            raise AssertionError(f"Missing strong linker wrap symbols: {missing_wraps}")
+        if not map_path.exists():
+            raise AssertionError(f"Missing linker map for origin check: {map_path}")
+        map_text = map_path.read_text(encoding='utf-8', errors='replace')
+        cur_obj = ''
+        seen_origins = {}
+        for ln in map_text.splitlines():
+            m_obj = re.match(r'^(?:\s+|\s\S+\s+)0x[0-9a-fA-F]+\s+0x[0-9a-fA-F]+\s+(.+)$', ln)
+            if m_obj:
+                cur_obj = m_obj.group(1).strip()
+                continue
+            m_sym = re.match(r'^\s+0x[0-9a-fA-F]+\s+([^\s]+)$', ln)
+            if m_sym:
+                sym_name = m_sym.group(1)
+                if sym_name in expected_ts_hooks or sym_name in wrap_expected:
+                    seen_origins[sym_name] = cur_obj
+        bad_origin = [(s, o) for s, o in seen_origins.items() if not o or 'timeshift_recomp.' in o]
+        if bad_origin:
+            raise AssertionError(f"Expected override resolved to guest recomp object: {bad_origin[:5]}")
+        missing_from_map = sorted(s for s in expected_ts_hooks if s not in seen_origins)
+        if missing_from_map:
+            raise AssertionError(f"Expected overrides missing from linker map: {missing_from_map[:5]}")
 
     # Record hashes and metadata
     elf_size = elf_path.stat().st_size
@@ -340,7 +457,7 @@ def audit_candidate(elf_path: Path, nro_path: Path):
         "candidate": "timeshift-renut-ticket6",
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "status": "PASS",
-        "objects_linked": 219,
+        "objects_linked": objects_linked if objects_linked is not None else len(expected_ts_hooks),
         "timeshift_hooks_count": len(expected_ts_hooks),
         "foreign_hooks_count": 0,
         "elf": {
@@ -367,7 +484,7 @@ def main():
     compile_app_units()
     objects = collect_objects()
     elf_path, map_path, nro_path = link_candidate(objects)
-    audit_candidate(elf_path, nro_path)
+    audit_candidate(elf_path, nro_path, objects_linked=len(objects))
     print("=== Switch App Build & Audit COMPLETED SUCCESSFULLY ===")
 
 if __name__ == '__main__':

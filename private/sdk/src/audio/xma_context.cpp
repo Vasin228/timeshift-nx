@@ -11,6 +11,9 @@
 
 #include <algorithm>
 #include <cstring>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #include <rex/audio/xma/context.h>
 #include <rex/audio/xma/decoder.h>
@@ -145,6 +148,9 @@ bool XmaContext::Work() {
   }
 
   std::lock_guard<std::mutex> lock(lock_);
+  if (!is_allocated() || !is_enabled()) {
+    return false;
+  }
   set_is_enabled(false);
 
   auto context_ptr = memory()->TranslateVirtual(guest_ptr());
@@ -668,8 +674,6 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
 
   uint8_t* current_input_buffer = GetCurrentInputBuffer(data);
 
-  input_buffer_.fill(0);
-
   // Loop-end frame: decode it here (output limited to loop_subframe_end),
   // jump to loop_start afterwards in the next-offset step.
   bool is_loop_end_frame = false;
@@ -725,6 +729,7 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
   const uint32_t next_packet_index = packet_index + packet_to_skip;
 
   // Frame header split across packet boundary.
+  bool second_half_filled = false;
   if (packet_info.current_frame_size_ == 0) {
     const uint8_t* next_packet = GetNextPacket(data, next_packet_index, current_input_packet_count);
     if (!next_packet) {
@@ -734,6 +739,7 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
     std::memcpy(input_buffer_.data(), packet + kBytesPerPacketHeader, kBytesPerPacketData);
     std::memcpy(input_buffer_.data() + kBytesPerPacketData, next_packet + kBytesPerPacketHeader,
                 kBytesPerPacketData);
+    second_half_filled = true;
 
     BitStream combined(input_buffer_.data(), (kBitsPerPacket - kBitsPerPacketHeader) * 2);
     combined.SetOffset(relative_offset - kBitsPerPacketHeader);
@@ -768,20 +774,25 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
       }
       std::memcpy(input_buffer_.data() + kBytesPerPacketData, next_packet + kBytesPerPacketHeader,
                   kBytesPerPacketData);
+      second_half_filled = true;
     }
   }
 
   std::memcpy(input_buffer_.data(), packet + kBytesPerPacketHeader, kBytesPerPacketData);
+  if (!second_half_filled) {
+    std::memset(input_buffer_.data() + kBytesPerPacketData, 0, 64);
+  }
 
   stream = BitStream(input_buffer_.data(), (kBitsPerPacket - kBitsPerPacketHeader) * 2);
   stream.SetOffset(relative_offset - kBitsPerPacketHeader);
 
-  xma_frame_.fill(0);
+  const size_t xma_clear_bytes = std::min<size_t>(
+      xma_frame_.size(),
+      4u + ((packet_info.current_frame_size_ + 15u) >> 3) + AV_INPUT_BUFFER_PADDING_SIZE);
+  std::memset(xma_frame_.data(), 0, xma_clear_bytes);
 
   const uint32_t padding_start =
       static_cast<uint8_t>(stream.Copy(xma_frame_.data() + 4, packet_info.current_frame_size_));
-
-  decoded_frame_.fill(0);
 
   int prep_status = PrepareDecoder(data->sample_rate, bool(data->is_stereo));
   if (prep_status < 0) {
@@ -796,7 +807,7 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
   const bool decoded = DecodePacket(av_context_, av_packet_, av_frame_);
   if (decoded) {
     ConvertFrame(reinterpret_cast<const uint8_t**>(&av_frame_->data), bool(data->is_stereo),
-                 decoded_frame_.data());
+                 raw_frame_.data());
     // Loop end: limit output to subframes 0..loop_subframe_end.
     const uint8_t decoded_output_limit =
         is_loop_end_frame ? static_cast<uint8_t>((data->loop_subframe_end + 1) << data->is_stereo)
@@ -809,10 +820,6 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
                                  : 0;
     loop_start_skip_pending_ = false;
 
-    // Upstream FFmpeg XMA decoder (with zero-delay fix) already outputs exactly aligned
-    // 512-sample frames. Deliver directly into raw_frame_ without the legacy 192-sample
-    // carry splice, eliminating the 93.75 Hz phase discontinuity and inter-sound carryover.
-    std::memcpy(raw_frame_.data(), decoded_frame_.data(), (kBytesPerFrameChannel << data->is_stereo));
     current_frame_remaining_subframes_ = 4 << data->is_stereo;
     loop_frame_output_limit_ = decoded_output_limit;
     current_frame_remaining_subframes_ -=
@@ -909,6 +916,31 @@ void XmaContext::ConvertFrame(const uint8_t** samples, bool is_two_channel,
       out_mm = _mm_shuffle_epi8(out_mm, shufmask);
       // Store, as [out + i * 2] movdqu.
       _mm_storeu_si128(reinterpret_cast<__m128i*>(&out[i]), out_mm);
+    }
+  }
+#elif defined(__aarch64__)
+  static_assert(kSamplesPerFrame % 8 == 0);
+  const auto in_channel_0 = reinterpret_cast<const float*>(samples[0]);
+  const float32x4_t v_lo = vdupq_n_f32(-1.0f);
+  const float32x4_t v_hi = vdupq_n_f32(1.0f);
+  const float32x4_t v_scale = vdupq_n_f32(scale);
+  if (is_two_channel) {
+    const auto in_channel_1 = reinterpret_cast<const float*>(samples[1]);
+    for (uint32_t i = 0; i < kSamplesPerFrame; i += 4) {
+      const float32x4_t c0 = vmulq_f32(vminq_f32(vmaxq_f32(vld1q_f32(&in_channel_0[i]), v_lo), v_hi), v_scale);
+      const float32x4_t c1 = vmulq_f32(vminq_f32(vmaxq_f32(vld1q_f32(&in_channel_1[i]), v_lo), v_hi), v_scale);
+      const int16x4_t s0 = vmovn_s32(vcvtq_s32_f32(c0));
+      const int16x4_t s1 = vmovn_s32(vcvtq_s32_f32(c1));
+      const int16x4x2_t zipped = vzip_s16(s0, s1);
+      const int16x8_t packed = vcombine_s16(zipped.val[0], zipped.val[1]);
+      vst1q_u8(reinterpret_cast<uint8_t*>(&out[i * 2]), vrev16q_u8(vreinterpretq_u8_s16(packed)));
+    }
+  } else {
+    for (uint32_t i = 0; i < kSamplesPerFrame; i += 8) {
+      const float32x4_t a = vmulq_f32(vminq_f32(vmaxq_f32(vld1q_f32(&in_channel_0[i]), v_lo), v_hi), v_scale);
+      const float32x4_t b = vmulq_f32(vminq_f32(vmaxq_f32(vld1q_f32(&in_channel_0[i + 4]), v_lo), v_hi), v_scale);
+      const int16x8_t packed = vcombine_s16(vmovn_s32(vcvtq_s32_f32(a)), vmovn_s32(vcvtq_s32_f32(b)));
+      vst1q_u8(reinterpret_cast<uint8_t*>(&out[i]), vrev16q_u8(vreinterpretq_u8_s16(packed)));
     }
   }
 #else

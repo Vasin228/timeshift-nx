@@ -28,6 +28,7 @@
 #include <rex/ui/windowed_app.h>
 #include <rex/ui/windowed_app_context.h>
 
+#if defined(TIMESHIFT_DEV_BUILD) && TIMESHIFT_DEV_BUILD
 namespace {
 std::atomic<uint64_t> g_wd_swaps{0};
 std::atomic<uint64_t> g_wd_renders{0};
@@ -75,6 +76,7 @@ void rex_watchdog_set_render_stage(uint32_t stage) {
   g_wd_render_stage.store(stage, std::memory_order_relaxed);
 }
 }
+#endif
 
 extern "C" {
   // Title override application budget (gives ~3.1 GB usable process RAM)
@@ -133,15 +135,18 @@ class SwitchWindowedAppContext : public WindowedAppContext {
     svcSetThreadCoreMask(CUR_THREAD_HANDLE, 1, (1u << 1) | (1u << 2));
     svcSetThreadPriority(CUR_THREAD_HANDLE, 0x22);
 
+#if defined(TIMESHIFT_DEV_BUILD) && TIMESHIFT_DEV_BUILD
     using Clock = std::chrono::steady_clock;
     const auto start_tp = Clock::now();
     auto last_hb_tp = start_tp;
     auto last_dump_tp = start_tp;
+#endif
 
     while (appletMainLoop() && !HasQuitFromUIThread()) {
       ExecutePendingFunctionsFromUIThread();
       svcSleepThread(10000000ULL);  // 10 ms tick (<0.01% CPU)
 
+#if defined(TIMESHIFT_DEV_BUILD) && TIMESHIFT_DEV_BUILD
       const auto now = Clock::now();
       if ((now - last_hb_tp) >= std::chrono::seconds(10)) {
         last_hb_tp = now;
@@ -159,6 +164,7 @@ class SwitchWindowedAppContext : public WindowedAppContext {
           ks->DumpThreads();
         }
       }
+#endif
     }
     return EXIT_SUCCESS;
   }
@@ -172,6 +178,7 @@ class SwitchWindowedAppContext : public WindowedAppContext {
 
 namespace {
 
+#if defined(TIMESHIFT_DEV_BUILD) && TIMESHIFT_DEV_BUILD
 void WriteWatchdogDump(const char* buf, size_t len, bool truncate, bool mirror_stderr) {
   const int flags = O_WRONLY | O_CREAT | (truncate ? O_TRUNC : O_APPEND);
   const int fd = open("sdmc:/switch/timeshift/freeze_dump.txt", flags, 0644);
@@ -314,6 +321,7 @@ void WatchdogThreadMain() {
     ++dump_stage;
   }
 }
+#endif
 
 int RunWindowedApp(int argc, char** argv) {
   // NVK keeps a pipeline cache on the SD card and writes it whenever a new
@@ -327,6 +335,7 @@ int RunWindowedApp(int argc, char** argv) {
   mkdir("sdmc:/switch", 0755);
   mkdir("sdmc:/switch/timeshift", 0755);
   mkdir("sdmc:/switch/timeshift/user", 0755);
+#if defined(TIMESHIFT_DEV_BUILD) && TIMESHIFT_DEV_BUILD
   FILE* log_fp = freopen("sdmc:/switch/timeshift/timeshift.log", "w", stdout);
   if (log_fp) {
     dup2(fileno(stdout), fileno(stderr));
@@ -336,6 +345,7 @@ int RunWindowedApp(int argc, char** argv) {
 
   printf("=== TimeShift Switch bootstrap starting ===\n");
   fflush(stdout);
+#endif
 
   static char default_arg0[] = "timeshift";
   static char* default_argv[] = {default_arg0, nullptr};
@@ -350,15 +360,19 @@ int RunWindowedApp(int argc, char** argv) {
 
   REXLOG_INFO("ReXGlue Switch bootstrap starting...");
 
+#if defined(TIMESHIFT_DEV_BUILD) && TIMESHIFT_DEV_BUILD
   g_wd_stop.store(false, std::memory_order_release);
   std::thread watchdog_thread(WatchdogThreadMain);
+#endif
 
   int result;
   {
     rex::ui::SwitchWindowedAppContext app_context;
     if (!app_context.Initialize()) {
+#if defined(TIMESHIFT_DEV_BUILD) && TIMESHIFT_DEV_BUILD
       g_wd_stop.store(true, std::memory_order_release);
       if (watchdog_thread.joinable()) watchdog_thread.join();
+#endif
       return EXIT_FAILURE;
     }
 
@@ -377,8 +391,10 @@ int RunWindowedApp(int argc, char** argv) {
     app->InvokeOnDestroy();
   }
 
+#if defined(TIMESHIFT_DEV_BUILD) && TIMESHIFT_DEV_BUILD
   g_wd_stop.store(true, std::memory_order_release);
   if (watchdog_thread.joinable()) watchdog_thread.join();
+#endif
 
   rex::FlushLogging();
   std::fflush(stdout);

@@ -12,6 +12,7 @@
 #include "renut_engine/gpu/backend/queued.h"
 #include "renut_engine/gpu/guest/widescreen.h"
 #include "me/masseffect/banjo_pmull_fingerprint.h"
+#include "achievement_overlay_bridge.h"
 #include "perf_breakdown.h"
 #include <rex/cvar.h>
 #include <rex/filesystem.h>
@@ -41,16 +42,36 @@
 #endif
 #if defined(__SWITCH__)
 #include <switch.h>
+#if TIMESHIFT_DEV_BUILD
 extern "C" void rex_watchdog_note_render(uint64_t frames);
 #endif
+#endif
+
+REXCVAR_DECLARE(bool, renut_fps_overlay);
+REXCVAR_DECLARE(std::string, renut_fps_cap);
+REXCVAR_DECLARE(std::string, renut_resolution);
+REXCVAR_DECLARE(bool, renut_fxaa);
+REXCVAR_DECLARE(std::string, renut_fsr);
+REXCVAR_DECLARE(std::string, renut_anisotropic_filtering);
+REXCVAR_DECLARE(bool, renut_vsync);
+REXCVAR_DECLARE(bool, renut_skip_orig_d3d);
+REXCVAR_DECLARE(bool, renut_skip_shadows);
+REXCVAR_DECLARE(bool, renut_deko3d_zcull);
+REXCVAR_DECLARE(bool, renut_deko3d_depth_compression);
+REXCVAR_DECLARE(bool, renut_deko3d_tiled_cache);
+REXCVAR_DECLARE(bool, renut_audio_reverb);
+REXCVAR_DECLARE(bool, renut_guest_profiler);
+REXCVAR_DECLARE(double, renut_gpu_profile);
 
 namespace timeshift::telemetry {
 extern std::atomic<uint32_t> g_telemetry_frame_draws;
 
 namespace {
+std::atomic<uint64_t> g_frame_gpu_us{0};
+#if TIMESHIFT_DETAILED_TELEMETRY
 constexpr uint32_t kWarmupFrames = 60;
-constexpr uint32_t kWindowFrames = 300;
-constexpr uint32_t kOnePctTailCount = 3;  // 1% of 300 frames
+constexpr uint32_t kWindowFrames = 150;
+constexpr uint32_t kOnePctTailCount = 2;  // ~1.3% tail of 150 frames
 
 std::atomic<uint32_t> g_frame_kicks{0};
 std::atomic<uint32_t> g_frame_pipeline_binds{0};
@@ -58,7 +79,6 @@ std::atomic<uint64_t> g_frame_upload_bytes{0};
 std::atomic<uint32_t> g_frame_resolves_drawn{0};
 std::atomic<uint32_t> g_frame_resolves_skipped{0};
 std::atomic<uint32_t> g_frame_depth_only{0};
-std::atomic<uint64_t> g_frame_gpu_us{0};
 std::atomic<uint64_t> g_frame_game_wait_us{0};
 
 struct PerfSample {
@@ -111,16 +131,18 @@ struct PerfSample {
   double orig_res_ms;
   uint64_t orig_res_cnt;
 };
+#endif
 
 void ResetPerFrameCounters() {
   g_telemetry_frame_draws.store(0, std::memory_order_relaxed);
+  g_frame_gpu_us.store(0, std::memory_order_relaxed);
+#if TIMESHIFT_DETAILED_TELEMETRY
   g_frame_kicks.store(0, std::memory_order_relaxed);
   g_frame_pipeline_binds.store(0, std::memory_order_relaxed);
   g_frame_upload_bytes.store(0, std::memory_order_relaxed);
   g_frame_resolves_drawn.store(0, std::memory_order_relaxed);
   g_frame_resolves_skipped.store(0, std::memory_order_relaxed);
   g_frame_depth_only.store(0, std::memory_order_relaxed);
-  g_frame_gpu_us.store(0, std::memory_order_relaxed);
   g_frame_game_wait_us.store(0, std::memory_order_relaxed);
   g_ticks_draw_adapter.store(0, std::memory_order_relaxed);
   g_ticks_orig_d3d.store(0, std::memory_order_relaxed);
@@ -158,9 +180,64 @@ void ResetPerFrameCounters() {
   g_orig_cnt_clr.store(0, std::memory_order_relaxed);
   g_orig_ticks_res.store(0, std::memory_order_relaxed);
   g_orig_cnt_res.store(0, std::memory_order_relaxed);
+#endif
 }
 
-[[maybe_unused]] void FlushPerfWindowCsv(const PerfSample* samples, uint32_t count) {
+#if TIMESHIFT_DETAILED_TELEMETRY
+struct DekoSnap {
+  uint64_t draws = 0;
+  uint64_t windowDraws = 0;
+  uint64_t pipelineBinds = 0;
+  uint64_t stateBinds = 0;
+  uint64_t barriersPrimitives = 0;
+  uint64_t barriersFragments = 0;
+  uint64_t barriersFull = 0;
+  uint64_t barriersImageInvalidate = 0;
+  uint64_t tiledCacheFlushes = 0;
+  uint64_t depthResolves = 0;
+  uint64_t copyUpload = 0;
+  uint64_t copyReadback = 0;
+  uint64_t copyImage = 0;
+  uint64_t copyResolve = 0;
+  uint64_t copyBlit = 0;
+  uint64_t shaderCompiles = 0;
+  uint64_t shaderCompileFailures = 0;
+};
+
+DekoSnap ReadDekoSnap() {
+  DekoSnap snap{};
+#if defined(PLUME_DEKO3D)
+  const plume::Deko3DStats& st = plume::GetDeko3DStats();
+  snap.draws = st.draws.load(std::memory_order_relaxed);
+  snap.windowDraws = st.windowDraws.load(std::memory_order_relaxed);
+  snap.pipelineBinds = st.pipelineBinds.load(std::memory_order_relaxed);
+  snap.stateBinds = st.stateBinds.load(std::memory_order_relaxed);
+  snap.barriersPrimitives = st.barriersPrimitives.load(std::memory_order_relaxed);
+  snap.barriersFragments = st.barriersFragments.load(std::memory_order_relaxed);
+  snap.barriersFull = st.barriersFull.load(std::memory_order_relaxed);
+  snap.barriersImageInvalidate = st.barriersImageInvalidate.load(std::memory_order_relaxed);
+  snap.tiledCacheFlushes = st.tiledCacheFlushes.load(std::memory_order_relaxed);
+  snap.depthResolves = st.depthResolves.load(std::memory_order_relaxed);
+  snap.copyUpload = st.copyUpload.load(std::memory_order_relaxed);
+  snap.copyReadback = st.copyReadback.load(std::memory_order_relaxed);
+  snap.copyImage = st.copyImage.load(std::memory_order_relaxed);
+  snap.copyResolve = st.copyResolve.load(std::memory_order_relaxed);
+  snap.copyBlit = st.copyBlit.load(std::memory_order_relaxed);
+  snap.shaderCompiles = st.shaderCompiles.load(std::memory_order_relaxed);
+  snap.shaderCompileFailures = st.shaderCompileFailures.load(std::memory_order_relaxed);
+#endif
+  return snap;
+}
+
+DekoSnap g_deko_prev{};
+bool g_deko_primed = false;
+
+void PrimeDekoBaseline() {
+  g_deko_prev = ReadDekoSnap();
+  g_deko_primed = true;
+}
+
+void FlushPerfWindowCsv(const PerfSample* samples, uint32_t count) {
   static char csv_buf[131072];
   size_t pos = 0;
   auto append = [&](int n) {
@@ -390,51 +467,108 @@ void ResetPerFrameCounters() {
   const std::string delta_rep = renut::gpu::SnapshotDeltaReport();
 
   REXLOG_INFO(
-      "[perf] 300f CSV: avg={:.2f}ms ({:.1f} FPS, 1%low={:.1f}), render={:.2f}ms, "
+      "[perf] {}f CSV: avg={:.2f}ms ({:.1f} FPS, 1%low={:.1f}), render={:.2f}ms, "
       "gpu={:.2f}ms, wait={:.2f}ms, draws={:.0f}, binds={:.0f}, submits={:.1f}, upload={:.1f}KB",
-      avg_frame_ms, avg_fps, low_1pct_fps, avg_render_ms, avg_gpu_ms,
+      count, avg_frame_ms, avg_fps, low_1pct_fps, avg_render_ms, avg_gpu_ms,
       avg_wait_ms, avg_draws, avg_binds, avg_submits, avg_upload_kb);
   REXLOG_INFO(
-      "[perf-cpu] 300f: gframe={:.2f}ms (logic={:.2f}, adp={:.2f}, orig_d3d={:.2f}, "
+      "[perf-cpu] {}f: gframe={:.2f}ms (logic={:.2f}, adp={:.2f}, orig_d3d={:.2f}, "
       "fwait={:.2f}[{:.1f}/f], fqry={:.2f}[{:.1f}/f], tile={:.2f}[{:.1f}/f], swap={:.2f}) "
       "cores=0x{:X} clk={}/{}/{}MHz ho=[{},{},{},{},{},{}]",
-      avg_gframe, avg_game_logic, avg_adp, avg_orig_d3d,
+      count, avg_gframe, avg_game_logic, avg_adp, avg_orig_d3d,
       avg_fwait, double(sum_fwait_cnt) / double(count),
       avg_fqry, double(sum_fqry_cnt) / double(count),
       avg_tiling, double(sum_tiling_cnt) / double(count),
       avg_swap, core_mask, cpu_mhz, gpu_mhz, emc_mhz,
       ho[0], ho[1], ho[2], ho[3], ho[4], ho[5]);
   REXLOG_INFO(
-      "[perf-thr] 300f cpu_ms/f: sim={:.2f} draw={:.2f} wrk={:.2f} ren={:.2f} aud={:.2f} strm={:.2f} allowed=0x{:X}",
-      thr_ms[0], thr_ms[1], thr_ms[2], thr_ms[3], thr_ms[4], thr_ms[5], allowed_mask);
+      "[perf-thr] {}f cpu_ms/f: sim={:.2f} draw={:.2f} wrk={:.2f} ren={:.2f} aud={:.2f} strm={:.2f} allowed=0x{:X}",
+      count, thr_ms[0], thr_ms[1], thr_ms[2], thr_ms[3], thr_ms[4], thr_ms[5], allowed_mask);
   REXLOG_INFO(
-      "[perf-ren] 300f: dev={:.2f} tex={:.2f} geo={:.2f} const={:.2f} "
+      "[perf-ren] {}f: dev={:.2f} tex={:.2f} geo={:.2f} const={:.2f} "
       "pipe={:.2f} res={:.2f} pres={:.2f} (sum={:.2f}ms)",
-      avg_ren_dev, avg_ren_tex, avg_ren_geo, avg_ren_const,
+      count, avg_ren_dev, avg_ren_tex, avg_ren_geo, avg_ren_const,
       avg_ren_pipe, avg_ren_res, avg_ren_pres, avg_ren_sum);
   REXLOG_INFO(
-      "[perf-tex] 300f: memo={:.0f} bind={:.0f} sample={:.2f}ms linear={:.2f}ms "
+      "[perf-tex] {}f: memo={:.0f} bind={:.0f} sample={:.2f}ms linear={:.2f}ms "
       "upload={:.2f}ms[{:.1f}/f,{:.1f}KB] create={:.2f}ms[{:.1f}/f] ho={:.2f}ms samp={:.2f}ms",
-      avg_tex_memo, avg_tex_bind, avg_tex_sample, avg_tex_linear,
+      count, avg_tex_memo, avg_tex_bind, avg_tex_sample, avg_tex_linear,
       avg_tex_upload, avg_tex_upload_cnt, avg_tex_upload_kb,
       avg_tex_create, avg_tex_create_cnt, avg_tex_handover, avg_tex_sampler);
   REXLOG_INFO(
-      "[perf-orig] 300f: didx={:.2f}ms[{:.0f}/f] up={:.2f}ms[{:.0f}/f] "
+      "[perf-orig] {}f: didx={:.2f}ms[{:.0f}/f] up={:.2f}ms[{:.0f}/f] "
       "clr={:.2f}ms[{:.0f}/f] res={:.2f}ms[{:.0f}/f]",
-      avg_orig_didx, avg_orig_didx_cnt, avg_orig_up, avg_orig_up_cnt,
+      count, avg_orig_didx, avg_orig_didx_cnt, avg_orig_up, avg_orig_up_cnt,
       avg_orig_clr, avg_orig_clr_cnt, avg_orig_res, avg_orig_res_cnt);
+  if (g_deko_primed) {
+    const DekoSnap cur = ReadDekoSnap();
+    const double inv = 1.0 / double(count);
+    REXLOG_INFO(
+        "[perf-deko] {}f/f: draws={:.1f}(win={:.1f}) pipe={:.1f} state={:.1f} "
+        "B[prim={:.1f} frag={:.1f} full={:.1f} inv={:.1f}] tiledFl={:.1f} zRes={:.1f} "
+        "cpy[up={:.1f} img={:.1f} res={:.1f} blit={:.1f} rd={:.1f}] uam={}(fail={})",
+        count,
+        double(cur.draws - g_deko_prev.draws) * inv,
+        double(cur.windowDraws - g_deko_prev.windowDraws) * inv,
+        double(cur.pipelineBinds - g_deko_prev.pipelineBinds) * inv,
+        double(cur.stateBinds - g_deko_prev.stateBinds) * inv,
+        double(cur.barriersPrimitives - g_deko_prev.barriersPrimitives) * inv,
+        double(cur.barriersFragments - g_deko_prev.barriersFragments) * inv,
+        double(cur.barriersFull - g_deko_prev.barriersFull) * inv,
+        double(cur.barriersImageInvalidate - g_deko_prev.barriersImageInvalidate) * inv,
+        double(cur.tiledCacheFlushes - g_deko_prev.tiledCacheFlushes) * inv,
+        double(cur.depthResolves - g_deko_prev.depthResolves) * inv,
+        double(cur.copyUpload - g_deko_prev.copyUpload) * inv,
+        double(cur.copyImage - g_deko_prev.copyImage) * inv,
+        double(cur.copyResolve - g_deko_prev.copyResolve) * inv,
+        double(cur.copyBlit - g_deko_prev.copyBlit) * inv,
+        double(cur.copyReadback - g_deko_prev.copyReadback) * inv,
+        cur.shaderCompiles - g_deko_prev.shaderCompiles,
+        cur.shaderCompileFailures - g_deko_prev.shaderCompileFailures);
+    g_deko_prev = cur;
+  }
+  uint64_t sum_res_drawn = 0, sum_res_skip = 0, sum_depth_only = 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    sum_res_drawn += samples[i].resolves_drawn;
+    sum_res_skip += samples[i].resolves_skipped;
+    sum_depth_only += samples[i].depth_only;
+  }
+  REXLOG_INFO(
+      "[perf-cfg] {}f: ver={} res={} fsr={} fxaa={} af={} cap={} vsync={} "
+      "zcull={} zcomp={} tiled={} skip_d3d={} shad_skip={} rev={} gprof={} gprof_s={:.1f} "
+      "res_drawn={:.1f}/f res_skip={:.1f}/f zonly={:.1f}/f",
+      count, TIMESHIFT_DEV_VERSION_STR,
+      REXCVAR_GET(renut_resolution), REXCVAR_GET(renut_fsr),
+      REXCVAR_GET(renut_fxaa) ? 1 : 0, REXCVAR_GET(renut_anisotropic_filtering),
+      REXCVAR_GET(renut_fps_cap), REXCVAR_GET(renut_vsync) ? 1 : 0,
+      REXCVAR_GET(renut_deko3d_zcull) ? 1 : 0,
+      REXCVAR_GET(renut_deko3d_depth_compression) ? 1 : 0,
+      REXCVAR_GET(renut_deko3d_tiled_cache) ? 1 : 0,
+      REXCVAR_GET(renut_skip_orig_d3d) ? 1 : 0,
+      REXCVAR_GET(renut_skip_shadows) ? 1 : 0,
+      REXCVAR_GET(renut_audio_reverb) ? 1 : 0,
+      REXCVAR_GET(renut_guest_profiler) ? 1 : 0,
+      REXCVAR_GET(renut_gpu_profile),
+      double(sum_res_drawn) / double(count),
+      double(sum_res_skip) / double(count),
+      double(sum_depth_only) / double(count));
   if (!delta_rep.empty()) {
     REXLOG_INFO("[perf-delta] {}", delta_rep);
   }
   FlushGuestProfilerWindow();
+  rex::FlushLogging();
 }
+#endif
 }  // namespace
 }  // namespace timeshift::telemetry
 
 // CVar for diagnostic shaders
 REXCVAR_DEFINE_BOOL(banjo_renut_diag_gpu_shaders, false, "Renut", "Diagnostic shader logging");
 REXCVAR_DEFINE_BOOL(renut_deko3d_zcull, true, "Renut", "Enable Deko3D hardware ZCull");
-REXCVAR_DEFINE_BOOL(renut_deko3d_depth_compression, false, "Renut", "Enable Deko3D hardware depth compression");
+REXCVAR_DEFINE_BOOL(renut_deko3d_depth_compression, true, "Renut", "Enable Deko3D hardware depth compression");
+REXCVAR_DEFINE_BOOL(renut_deko3d_tiled_cache, false, "Renut", "Enable Deko3D Maxwell hardware tiled cache");
+REXCVAR_DEFINE_STRING(renut_gyro_mode, "RS", "Renut", "Switch gyroscope aim mode: Off, RS, Always");
+REXCVAR_DEFINE_STRING(renut_gyro_sens, "Med", "Renut", "Switch gyroscope sensitivity: Low, Med, High, Ultra");
 
 namespace {
 
@@ -529,6 +663,7 @@ Latched g_latched = []() {
   l.output_trim = false;        // Eliminate specialization 901 runtime compilation storms
   l.alpha_spec = false;         // Eliminate specialization 901 runtime compilation storms
   l.tess_spec = true;
+  l.ring_cleaner = true;
   return l;
 }();
 std::atomic<bool> g_latched_ready{true};
@@ -561,6 +696,7 @@ void LatchTuning() {
   g_latched.output_trim = false;
   g_latched.alpha_spec = false;
   g_latched.tess_spec = true;
+  g_latched.ring_cleaner = true;
   g_latched.diag_gpu_shaders = REXCVAR_GET(banjo_renut_diag_gpu_shaders);
   g_latched_ready.store(true, std::memory_order_release);
 }
@@ -614,7 +750,7 @@ void OnRenderThreadStart() {
 void OnPrebuildWorkerStart() {
 #if defined(__SWITCH__)
   svcSetThreadCoreMask(CUR_THREAD_HANDLE, 2, 1u << 2);
-  svcSetThreadPriority(CUR_THREAD_HANDLE, 0x2E);
+  svcSetThreadPriority(CUR_THREAD_HANDLE, 0x28);
 #endif
 }
 void OnBackgroundThreadStart(const char *what) {
@@ -637,13 +773,13 @@ void CountKick() {}
 void CountDrawKind(bool depth_only, bool depth_only_plain, bool writes_nothing, bool partial_mask) {
   (void)depth_only; (void)depth_only_plain; (void)writes_nothing; (void)partial_mask;
 }
-uint64_t TextureReserveBytes() { return 512ull << 20; }
-uint64_t StreamCacheMaxBytes(uint64_t renut_max) { (void)renut_max; return 64ull << 20; }
-uint64_t StreamCacheIdleFrames(uint64_t renut_frames) { (void)renut_frames; return 600u; }
+uint64_t TextureReserveBytes() { return 256ull << 20; }
+uint64_t StreamCacheMaxBytes(uint64_t renut_max) { (void)renut_max; return 32ull << 20; }
+uint64_t StreamCacheIdleFrames(uint64_t renut_frames) { (void)renut_frames; return 150u; }
 uint32_t UploadTrimResets(uint32_t renut_resets, uint32_t frames_in_flight) {
   (void)renut_resets;
   (void)frames_in_flight;
-  return 120u;
+  return 30u;
 }
 void CountReserveEviction(uint64_t textures) { (void)textures; }
 void ControlNvkLocked() {}
@@ -660,6 +796,10 @@ bool Deko3DZcullOn() {
 }
 bool Deko3DBarrierMergeOn() { return true; }
 bool Deko3DBarrierLeanOn() { return true; }
+bool Deko3DTiledCacheOn() {
+  static const bool on = REXCVAR_GET(renut_deko3d_tiled_cache);
+  return on;
+}
 bool Deko3DVsOutputsOn() { return false; }
 bool Deko3DUamPrmtOn() { return true; }
 bool EarlyHoistOn() { return true; }
@@ -683,29 +823,45 @@ unsigned Deko3DUamFlags() { return 1471u; }
 int Deko3DCompileCore() { return 2; }
 int Deko3DCompilePriority() { return 0x2C; }
 void CountKickSubmit(int kicks) {
+#if TIMESHIFT_DETAILED_TELEMETRY
   // Only kicks == 0 represents an actual GPU command list submit; 1 and 2 track RingCleaner flushes.
   if (kicks == 0) {
     timeshift::telemetry::g_frame_kicks.fetch_add(1, std::memory_order_relaxed);
   }
+#else
+  (void)kicks;
+#endif
 }
 void CountExactMemoHit(uint64_t bytes) { (void)bytes; }
 void CountRingPublished(uint64_t bytes) {
+#if TIMESHIFT_DETAILED_TELEMETRY
   timeshift::telemetry::g_frame_upload_bytes.fetch_add(bytes, std::memory_order_relaxed);
+#else
+  (void)bytes;
+#endif
 }
 void CountDeviceSwizzle(uint32_t frame) { (void)frame; }
 void CountHeaderDescDiffer(uint32_t frame) { (void)frame; }
 void CountDrawnResolve() {
+#if TIMESHIFT_DETAILED_TELEMETRY
   timeshift::telemetry::g_frame_resolves_drawn.fetch_add(1, std::memory_order_relaxed);
+#endif
 }
 void CountSkippedResolve(bool by_clear) {
   (void)by_clear;
+#if TIMESHIFT_DETAILED_TELEMETRY
   timeshift::telemetry::g_frame_resolves_skipped.fetch_add(1, std::memory_order_relaxed);
+#endif
 }
 void CountLazyWords(int what) { (void)what; }
 void CountHandOver(int what) {
+#if TIMESHIFT_DETAILED_TELEMETRY
   if (what >= 0 && what < 6) {
     timeshift::telemetry::g_handover_counts[what].fetch_add(1, std::memory_order_relaxed);
   }
+#else
+  (void)what;
+#endif
 }
 void CountPushedConstants(uint64_t bytes, int what) { (void)bytes; (void)what; }
 void CountFetchAlignment(bool aligned) { (void)aligned; }
@@ -715,7 +871,9 @@ void CountBoolSpec(BoolSpecEvent event) { (void)event; }
 void ReportNvk() {}
 void BeforePipelineBind(plume::RenderPipeline *pipeline) {
   (void)pipeline;
+#if TIMESHIFT_DETAILED_TELEMETRY
   timeshift::telemetry::g_frame_pipeline_binds.fetch_add(1, std::memory_order_relaxed);
+#endif
 }
 int DiagBuildDelayMs() { return 0; }
 void ResolveTraceFrameStart() {}
@@ -731,6 +889,7 @@ void BeforeDeviceCreated() {
   opts.compilePriority = Deko3DCompilePriority();
   opts.mergeBarriers = Deko3DBarrierMergeOn();
   opts.leanBarriers = Deko3DBarrierLeanOn();
+  opts.tiledCache = Deko3DTiledCacheOn();
   plume::Deko3DSetOptions(opts);
 #endif
 }
@@ -740,7 +899,9 @@ void StatsGameFrame() {}
 void StatsRenderThreadFrame(double busy_ms) { (void)busy_ms; }
 void StatsGpuFrame(double ms) { (void)ms; }
 void CountDepthOnly() {
+#if TIMESHIFT_DETAILED_TELEMETRY
   timeshift::telemetry::g_frame_depth_only.fetch_add(1, std::memory_order_relaxed);
+#endif
 }
 void CountLateStale(uint64_t copies) { (void)copies; }
 
@@ -788,7 +949,7 @@ uint32_t QuantizeTenth(double val) {
   return static_cast<uint32_t>(rounded);
 }
 
-void UpdateLiveFpsStats(double frame_ms, double ren_ms, double gpu_ms, uint32_t draws) {
+void UpdateLiveFpsStats(uint32_t frame_idx, double frame_ms, double ren_ms, double gpu_ms, uint32_t draws) {
   const double clamped_ms = std::max(0.01, frame_ms);
 
   // 0.25s rolling window for the in-game FPS HUD overlay.
@@ -822,7 +983,72 @@ void UpdateLiveFpsStats(double frame_ms, double ren_ms, double gpu_ms, uint32_t 
     hud_draws = 0;
     hud_frames = 0;
   }
+
+#if TIMESHIFT_DETAILED_TELEMETRY
+  if (frame_idx == kWarmupFrames && !g_deko_primed) {
+    PrimeDekoBaseline();
+  }
+  if (frame_idx >= kWarmupFrames) {
+    static PerfSample s_window[kWindowFrames]{};
+    static uint32_t s_win_pos = 0;
+    PerfSample& s = s_window[s_win_pos++];
+    s.frame_idx = frame_idx;
+    s.frame_ms = clamped_ms;
+    s.render_busy_ms = ren_ms;
+    s.gpu_ms = gpu_ms;
+    s.game_wait_ms = double(g_frame_game_wait_us.exchange(0, std::memory_order_relaxed)) / 1000.0;
+    s.draws = draws;
+    s.pipeline_binds = g_frame_pipeline_binds.exchange(0, std::memory_order_relaxed);
+    s.cmd_submits = g_frame_kicks.exchange(0, std::memory_order_relaxed);
+    s.upload_bytes = g_frame_upload_bytes.exchange(0, std::memory_order_relaxed);
+    s.resolves_drawn = g_frame_resolves_drawn.exchange(0, std::memory_order_relaxed);
+    s.resolves_skipped = g_frame_resolves_skipped.exchange(0, std::memory_order_relaxed);
+    s.depth_only = g_frame_depth_only.exchange(0, std::memory_order_relaxed);
+    s.draw_adp_ms = TicksToMs(g_ticks_draw_adapter.exchange(0, std::memory_order_relaxed));
+    s.orig_d3d_ms = TicksToMs(g_ticks_orig_d3d.exchange(0, std::memory_order_relaxed));
+    s.fence_wait_ms = TicksToMs(g_ticks_fence_wait.exchange(0, std::memory_order_relaxed));
+    s.fence_qry_ms = TicksToMs(g_ticks_fence_query.exchange(0, std::memory_order_relaxed));
+    s.tiling_ms = TicksToMs(g_ticks_tiling.exchange(0, std::memory_order_relaxed));
+    s.swap_ms = TicksToMs(g_ticks_swap.exchange(0, std::memory_order_relaxed));
+    s.game_frame_ms = TicksToMs(g_ticks_game_frame.exchange(0, std::memory_order_relaxed));
+    s.fence_wait_cnt = g_count_fence_wait.exchange(0, std::memory_order_relaxed);
+    s.fence_qry_cnt = g_count_fence_query.exchange(0, std::memory_order_relaxed);
+    s.tiling_cnt = g_count_tiling.exchange(0, std::memory_order_relaxed);
+    s.ren_dev_ms = TicksToMs(g_ren_ticks_dev.exchange(0, std::memory_order_relaxed));
+    s.ren_tex_ms = TicksToMs(g_ren_ticks_tex.exchange(0, std::memory_order_relaxed));
+    s.ren_geo_ms = TicksToMs(g_ren_ticks_geo.exchange(0, std::memory_order_relaxed));
+    s.ren_const_ms = TicksToMs(g_ren_ticks_const.exchange(0, std::memory_order_relaxed));
+    s.ren_pipe_ms = TicksToMs(g_ren_ticks_pipe.exchange(0, std::memory_order_relaxed));
+    s.ren_res_ms = TicksToMs(g_ren_ticks_res.exchange(0, std::memory_order_relaxed));
+    s.ren_pres_ms = TicksToMs(g_ren_ticks_pres.exchange(0, std::memory_order_relaxed));
+    s.tex_memo_hits = g_tex_memo_hits.exchange(0, std::memory_order_relaxed);
+    s.tex_bind_calls = g_tex_bind_calls.exchange(0, std::memory_order_relaxed);
+    s.tex_create_cnt = g_tex_create_cnt.exchange(0, std::memory_order_relaxed);
+    s.tex_upload_cnt = g_tex_upload_cnt.exchange(0, std::memory_order_relaxed);
+    s.tex_upload_bytes = g_tex_upload_bytes.exchange(0, std::memory_order_relaxed);
+    s.tex_sample_ms = TicksToMs(g_tex_ticks_sample.exchange(0, std::memory_order_relaxed));
+    s.tex_linear_ms = TicksToMs(g_tex_ticks_linear.exchange(0, std::memory_order_relaxed));
+    s.tex_upload_ms = TicksToMs(g_tex_ticks_upload.exchange(0, std::memory_order_relaxed));
+    s.tex_create_ms = TicksToMs(g_tex_ticks_create.exchange(0, std::memory_order_relaxed));
+    s.tex_handover_ms = TicksToMs(g_tex_ticks_handover.exchange(0, std::memory_order_relaxed));
+    s.tex_sampler_ms = TicksToMs(g_tex_ticks_sampler.exchange(0, std::memory_order_relaxed));
+    s.orig_didx_ms = TicksToMs(g_orig_ticks_didx.exchange(0, std::memory_order_relaxed));
+    s.orig_didx_cnt = g_orig_cnt_didx.exchange(0, std::memory_order_relaxed);
+    s.orig_up_ms = TicksToMs(g_orig_ticks_up.exchange(0, std::memory_order_relaxed));
+    s.orig_up_cnt = g_orig_cnt_up.exchange(0, std::memory_order_relaxed);
+    s.orig_clr_ms = TicksToMs(g_orig_ticks_clr.exchange(0, std::memory_order_relaxed));
+    s.orig_clr_cnt = g_orig_cnt_clr.exchange(0, std::memory_order_relaxed);
+    s.orig_res_ms = TicksToMs(g_orig_ticks_res.exchange(0, std::memory_order_relaxed));
+    s.orig_res_cnt = g_orig_cnt_res.exchange(0, std::memory_order_relaxed);
+    if (s_win_pos >= kWindowFrames) {
+      FlushPerfWindowCsv(s_window, kWindowFrames);
+      s_win_pos = 0;
+    }
+  }
+#else
+  (void)frame_idx;
   (void)ren_ms;
+#endif
 }
 
 }  // namespace
@@ -849,19 +1075,27 @@ void OnRenderThreadFrame(double busy_ms) {
   s_has_prev = true;
 
   const uint32_t frame_idx = s_total_frames++;
-#if defined(__SWITCH__)
+#if defined(__SWITCH__) && TIMESHIFT_DEV_BUILD
   rex_watchdog_note_render(uint64_t(frame_idx) + 1u);
+#endif
+#if TIMESHIFT_DETAILED_TELEMETRY
+  timeshift::telemetry::AccountThreadCpuTicks(3);
 #endif
   const double cur_gpu_ms =
       double(timeshift::telemetry::g_frame_gpu_us.exchange(0, std::memory_order_relaxed)) / 1000.0;
   const uint32_t cur_draws =
       timeshift::telemetry::g_telemetry_frame_draws.exchange(0, std::memory_order_relaxed);
-  timeshift::telemetry::UpdateLiveFpsStats(frame_ms, busy_ms, cur_gpu_ms, cur_draws);
+  timeshift::telemetry::UpdateLiveFpsStats(frame_idx, frame_ms, busy_ms, cur_gpu_ms, cur_draws);
+
   timeshift::telemetry::ResetPerFrameCounters();
 }
 void OnGameThreadWait(double ms) {
+#if TIMESHIFT_DETAILED_TELEMETRY
   const uint64_t us = ms > 0.0 ? static_cast<uint64_t>(ms * 1000.0) : 0ULL;
   timeshift::telemetry::g_frame_game_wait_us.fetch_add(us, std::memory_order_relaxed);
+#else
+  (void)ms;
+#endif
 }
 
 }  // namespace renut::frame_stats
@@ -885,16 +1119,6 @@ REXCVAR_DEFINE_INT32(renut_far_plane_m, 0, "Renut",
                      "Camera far-plane max distance in meters (0 = original 10000m)");
 REXCVAR_DEFINE_STRING(renut_force_level, "", "Renut",
                       "Override level name for automated shader harvesting");
-REXCVAR_DECLARE(bool, renut_fps_overlay);
-REXCVAR_DECLARE(std::string, renut_fps_cap);
-REXCVAR_DECLARE(std::string, renut_resolution);
-REXCVAR_DECLARE(bool, renut_fxaa);
-REXCVAR_DECLARE(std::string, renut_fsr);
-REXCVAR_DECLARE(std::string, renut_anisotropic_filtering);
-REXCVAR_DECLARE(bool, renut_skip_orig_d3d);
-REXCVAR_DECLARE(bool, renut_deko3d_zcull);
-REXCVAR_DECLARE(bool, renut_deko3d_depth_compression);
-REXCVAR_DECLARE(bool, renut_audio_reverb);
 
 extern "C" {
 void __real_sub_821EFB10(PPCContext& ctx, uint8_t* base);
@@ -929,11 +1153,26 @@ void __wrap_sub_822720D8(PPCContext& ctx, uint8_t* base) {
   __real_sub_822720D8(ctx, base);
 }
 
+std::atomic<float> g_main_cam_fov_y{0.0f};
+
 void __real_sub_821E1E50(PPCContext& ctx, uint8_t* base);
 
 void __wrap_sub_821E1E50(PPCContext& ctx, uint8_t* base) {
   const uint32_t cam_va = ctx.r4.u32;
+  if (ctx.lr == 0x8227624C && cam_va >= 0x10000u && cam_va < 0xF0000000u) {
+    const uint32_t fov_host = __builtin_bswap32(*reinterpret_cast<const uint32_t*>(base + cam_va + 336));
+    float fov_y = 0.0f;
+    std::memcpy(&fov_y, &fov_host, sizeof(fov_y));
+    if (std::isfinite(fov_y) && fov_y > 1.0f && fov_y < 179.0f) {
+      g_main_cam_fov_y.store(fov_y, std::memory_order_relaxed);
+    }
+  }
   const int32_t far_m = REXCVAR_GET(renut_far_plane_m);
+  static std::atomic<bool> s_far_dirty{false};
+  if (far_m <= 0 && !s_far_dirty.load(std::memory_order_relaxed)) {
+    __real_sub_821E1E50(ctx, base);
+    return;
+  }
   if (cam_va != 0) {
     struct FarEntry { uint32_t last_written_be = 0; uint32_t orig_be = 0; };
     static std::mutex s_far_mtx;
@@ -949,6 +1188,9 @@ void __wrap_sub_821E1E50(PPCContext& ctx, uint8_t* base) {
     std::memcpy(&orig_far, &orig_host, sizeof(orig_far));
     if (std::isfinite(orig_far) && orig_far > 25.0f) {
       const float new_far = (far_m <= 0) ? orig_far : std::min(orig_far, float(far_m));
+      if (far_m > 0) {
+        s_far_dirty.store(true, std::memory_order_relaxed);
+      }
       uint32_t new_host = 0;
       std::memcpy(&new_host, &new_far, sizeof(new_host));
       ent.last_written_be = __builtin_bswap32(new_host);
@@ -970,6 +1212,174 @@ void __wrap_sub_82281840(PPCContext& ctx, uint8_t* base) {
 
 void __real___imp__XamInputGetState(PPCContext& ctx, uint8_t* base);
 
+namespace {
+
+void ApplySwitchGyroToRightStick(uint8_t* base, uint32_t state_va, bool rs_aim_active) {
+#if defined(__SWITCH__)
+  const std::string& mode = REXCVAR_GET(renut_gyro_mode);
+  if (mode == "Off" || mode.empty())
+    return;
+  if (mode == "RS" && !rs_aim_active)
+    return;
+
+  static HidSixAxisSensorHandle s_handles[4]{};
+  static std::once_flag s_init_once;
+  std::call_once(s_init_once, [] {
+    hidGetSixAxisSensorHandles(&s_handles[0], 1, HidNpadIdType_Handheld, HidNpadStyleTag_NpadHandheld);
+    hidGetSixAxisSensorHandles(&s_handles[1], 1, HidNpadIdType_No1, HidNpadStyleTag_NpadFullKey);
+    hidGetSixAxisSensorHandles(&s_handles[2], 2, HidNpadIdType_No1, HidNpadStyleTag_NpadJoyDual);
+    HidSixAxisSensorHandle zero{};
+    for (const auto& h : s_handles) {
+      if (std::memcmp(&h, &zero, sizeof(h)) != 0) {
+        hidStartSixAxisSensor(h);
+      }
+    }
+  });
+
+  // Order matches Handheld -> Pro Controller -> Right Joy-Con -> Left Joy-Con.
+  static constexpr int kOrder[4] = {0, 1, 3, 2};
+  HidSixAxisSensorState states[8]{};
+  size_t n = 0;
+  int active_idx = -1;
+  HidSixAxisSensorHandle zero{};
+  for (int idx : kOrder) {
+    if (std::memcmp(&s_handles[idx], &zero, sizeof(zero)) == 0)
+      continue;
+    const size_t cnt = hidGetSixAxisSensorStates(s_handles[idx], states, 8);
+    if (cnt > 0 && (states[0].attributes & HidSixAxisSensorAttribute_IsConnected) != 0) {
+      n = cnt;
+      active_idx = idx;
+      break;
+    }
+  }
+  if (active_idx < 0 || n == 0)
+    return;
+
+  static uint64_t s_last_sampling = 0;
+  static int s_last_handle = -1;
+  static float s_cached_yaw_right = 0.0f;
+  static float s_cached_pitch_up = 0.0f;
+  static float s_up_x = 0.0f;
+  static float s_up_y = 0.7071f;
+  static float s_up_z = 0.7071f;
+  static bool s_logged_first = false;
+
+  if (active_idx != s_last_handle) {
+    s_last_handle = active_idx;
+    s_last_sampling = 0;
+    s_cached_yaw_right = 0.0f;
+    s_cached_pitch_up = 0.0f;
+  }
+
+  if (!s_logged_first) {
+    s_logged_first = true;
+    REXLOG_INFO("[gyro] active={} attr=0x{:X} accel=({:.3f},{:.3f},{:.3f}) av=({:.4f},{:.4f},{:.4f})",
+                active_idx, states[0].attributes,
+                states[0].acceleration.x, states[0].acceleration.y, states[0].acceleration.z,
+                states[0].angular_velocity.x, states[0].angular_velocity.y, states[0].angular_velocity.z);
+  }
+
+  if (states[0].sampling_number != s_last_sampling) {
+    float avg_vx = 0.0f, avg_vy = 0.0f, avg_vz = 0.0f;
+    float avg_ax = 0.0f, avg_ay = 0.0f, avg_az = 0.0f;
+    size_t used = 0;
+    const size_t limit = std::min<size_t>(n, 4);
+    for (size_t i = 0; i < limit; ++i) {
+      if (s_last_sampling != 0 && states[i].sampling_number <= s_last_sampling && used > 0)
+        break;
+      avg_vx += states[i].angular_velocity.x;
+      avg_vy += states[i].angular_velocity.y;
+      avg_vz += states[i].angular_velocity.z;
+      avg_ax += states[i].acceleration.x;
+      avg_ay += states[i].acceleration.y;
+      avg_az += states[i].acceleration.z;
+      ++used;
+      if (s_last_sampling == 0)
+        break;
+    }
+    s_last_sampling = states[0].sampling_number;
+    if (used > 0) {
+      const float inv = 1.0f / float(used);
+      avg_vx *= inv;
+      avg_vy *= inv;
+      avg_vz *= inv;
+      avg_ax *= inv;
+      avg_ay *= inv;
+      avg_az *= inv;
+
+      // Horizon reports gravity pointing downward (~(0,0,-1) when lying face-up, ~(0,-1,0) when upright).
+      // Negate accel to get world-up; ignore large linear shakes outside ~[0.4g..1.6g].
+      const float a_mag2 = avg_ax * avg_ax + avg_ay * avg_ay + avg_az * avg_az;
+      if (a_mag2 > 0.16f && a_mag2 < 2.56f) {
+        const float inv_a = 1.0f / std::sqrt(a_mag2);
+        const float ux = -avg_ax * inv_a;
+        const float uy = -avg_ay * inv_a;
+        const float uz = -avg_az * inv_a;
+        s_up_x = s_up_x * 0.85f + ux * 0.15f;
+        s_up_y = s_up_y * 0.85f + uy * 0.15f;
+        s_up_z = s_up_z * 0.85f + uz * 0.15f;
+        const float u_mag2 = s_up_x * s_up_x + s_up_y * s_up_y + s_up_z * s_up_z;
+        if (u_mag2 > 0.01f) {
+          const float inv_u = 1.0f / std::sqrt(u_mag2);
+          s_up_x *= inv_u;
+          s_up_y *= inv_u;
+          s_up_z *= inv_u;
+        }
+      }
+
+      // World-space yaw CCW = dot(av, up) -> negate for right turn (+sThumbRX).
+      // Local X pitch: positive tilts screen back/up (+sThumbRY).
+      s_cached_yaw_right = -(avg_vx * s_up_x + avg_vy * s_up_y + avg_vz * s_up_z);
+      s_cached_pitch_up = avg_vx;
+    }
+  }
+
+  const std::string& sens_cfg = REXCVAR_GET(renut_gyro_sens);
+  float sens_mult = 1.0f;
+  if (sens_cfg == "Low") sens_mult = 0.6f;
+  else if (sens_cfg == "High") sens_mult = 1.5f;
+  else if (sens_cfg == "Ultra") sens_mult = 2.2f;
+
+  // Horizon angular_velocity is in turns/s (1.0 = 360 deg/s).
+  constexpr float kDeadband = 0.008f;
+  constexpr float kAntiDeadzone = 5200.0f;
+  constexpr float kGyroGain = 52000.0f;
+
+  const float gx = s_cached_yaw_right;
+  const float gy = s_cached_pitch_up;
+  const float gmag = std::sqrt(gx * gx + gy * gy);
+  if (gmag <= kDeadband)
+    return;
+
+  const float eff = gmag - kDeadband;
+  const float ramp = std::clamp(eff / 0.025f, 0.0f, 1.0f);
+  const float mag_out = (kAntiDeadzone * ramp) + eff * kGyroGain * sens_mult;
+  const float inv_g = 1.0f / gmag;
+  const float add_x = gx * inv_g * mag_out;
+  const float add_y = gy * inv_g * mag_out;
+
+  const int16_t raw_rx =
+      static_cast<int16_t>(__builtin_bswap16(*reinterpret_cast<const uint16_t*>(base + state_va + 12)));
+  const int16_t raw_ry =
+      static_cast<int16_t>(__builtin_bswap16(*reinterpret_cast<const uint16_t*>(base + state_va + 14)));
+  const float stick_x = (std::abs(int(raw_rx)) > 4000) ? float(raw_rx) : 0.0f;
+  const float stick_y = (std::abs(int(raw_ry)) > 4000) ? float(raw_ry) : 0.0f;
+
+  const int32_t out_x = std::clamp(static_cast<int32_t>(std::lround(stick_x + add_x)), -32767, 32767);
+  const int32_t out_y = std::clamp(static_cast<int32_t>(std::lround(stick_y + add_y)), -32767, 32767);
+  *reinterpret_cast<uint16_t*>(base + state_va + 12) =
+      __builtin_bswap16(static_cast<uint16_t>(static_cast<int16_t>(out_x)));
+  *reinterpret_cast<uint16_t*>(base + state_va + 14) =
+      __builtin_bswap16(static_cast<uint16_t>(static_cast<int16_t>(out_y)));
+#else
+  (void)base;
+  (void)state_va;
+  (void)left_trigger;
+#endif
+}
+
+}  // namespace
+
 void __wrap___imp__XamInputGetState(PPCContext& ctx, uint8_t* base) {
   const uint32_t user_index = ctx.r3.u32;
   const uint32_t flags = ctx.r4.u32;
@@ -988,6 +1398,11 @@ void __wrap___imp__XamInputGetState(PPCContext& ctx, uint8_t* base) {
   static uint64_t s_start_tap_until_ms = 0;
   static uint16_t s_repeat_btn = 0;
   static uint64_t s_repeat_next_ms = 0;
+  static bool s_rs_aim_active = false;
+  static uint64_t s_aim_enter_ms = 0;
+  static float s_pre_aim_fov_y = 0.0f;
+  static float s_aim_min_fov_y = 0.0f;
+  static bool s_aim_saw_zoom = false;
 
   std::lock_guard<std::mutex> lock(s_input_mtx);
   const uint64_t now_ms =
@@ -1000,8 +1415,66 @@ void __wrap___imp__XamInputGetState(PPCContext& ctx, uint8_t* base) {
   constexpr uint16_t kBtnLeft = 0x0004;
   constexpr uint16_t kBtnRight = 0x0008;
   constexpr uint16_t kBtnStart = 0x0010;
+  constexpr uint16_t kBtnRThumb = 0x0080;
+  constexpr uint16_t kBtnL = 0x0100;
+  constexpr uint16_t kBtnR = 0x0200;
   constexpr uint16_t kBtnA = 0x1000;
   constexpr uint16_t kBtnB = 0x2000;
+  constexpr uint16_t kBtnX = 0x4000;
+  constexpr uint16_t kBtnY = 0x8000;
+
+  // Map Left Stick Y into synthetic Up/Down for overlay scrolling.
+  const int16_t raw_ly =
+      static_cast<int16_t>(__builtin_bswap16(*reinterpret_cast<const uint16_t*>(base + state_va + 10)));
+  uint16_t nav_buttons = buttons;
+  if (raw_ly > 16000) nav_buttons |= kBtnUp;
+  if (raw_ly < -16000) nav_buttons |= kBtnDown;
+  static uint16_t s_prev_nav = 0;
+
+  if (timeshift::achievements::g_overlay_open.load(std::memory_order_relaxed)) {
+    s_rs_aim_active = false;
+    s_aim_saw_zoom = false;
+    auto step_ach = [&](uint16_t mask) -> bool {
+      if ((nav_buttons & mask) == 0)
+        return false;
+      if ((s_prev_nav & mask) == 0) {
+        s_repeat_btn = mask;
+        s_repeat_next_ms = now_ms + 320;
+        return true;
+      }
+      if (s_repeat_btn == mask && now_ms >= s_repeat_next_ms) {
+        s_repeat_next_ms = now_ms + 90;
+        return true;
+      }
+      return false;
+    };
+
+    const bool press_b = (buttons & kBtnB) != 0 && (s_prev_buttons & kBtnB) == 0;
+    const bool press_start = (buttons & kBtnStart) != 0 && (s_prev_buttons & kBtnStart) == 0;
+    if (press_b || press_start) {
+      timeshift::achievements::g_overlay_open.store(false, std::memory_order_relaxed);
+    } else {
+      const int total = timeshift::achievements::ItemCount();
+      if (total > 0) {
+        int cur = timeshift::achievements::g_overlay_cursor.load(std::memory_order_relaxed);
+        if (step_ach(kBtnUp)) {
+          cur = (cur - 1 + total) % total;
+        } else if (step_ach(kBtnDown)) {
+          cur = (cur + 1) % total;
+        } else if (step_ach(kBtnLeft) || step_ach(kBtnL)) {
+          cur = std::max(0, cur - 6);
+        } else if (step_ach(kBtnRight) || step_ach(kBtnR)) {
+          cur = std::min(total - 1, cur + 6);
+        }
+        timeshift::achievements::g_overlay_cursor.store(cur, std::memory_order_relaxed);
+      }
+    }
+
+    std::memset(base + state_va + 4, 0, 12);
+    s_prev_buttons = raw_buttons;
+    s_prev_nav = nav_buttons;
+    return;
+  }
 
   const bool start_now = (buttons & kBtnStart) != 0;
   const bool start_prev = (s_prev_buttons & kBtnStart) != 0;
@@ -1039,10 +1512,10 @@ void __wrap___imp__XamInputGetState(PPCContext& ctx, uint8_t* base) {
 
     int cur = timeshift::telemetry::g_menu_cursor.load(std::memory_order_relaxed);
     if (step_dir(kBtnUp)) {
-      cur = (cur + 13) % 14;
+      cur = (cur + 16) % 17;
       timeshift::telemetry::g_menu_cursor.store(cur, std::memory_order_relaxed);
     } else if (step_dir(kBtnDown)) {
-      cur = (cur + 1) % 14;
+      cur = (cur + 1) % 17;
       timeshift::telemetry::g_menu_cursor.store(cur, std::memory_order_relaxed);
     }
 
@@ -1118,6 +1591,28 @@ void __wrap___imp__XamInputGetState(PPCContext& ctx, uint8_t* base) {
         case 10: REXCVAR_SET(renut_deko3d_depth_compression, !REXCVAR_GET(renut_deko3d_depth_compression)); break;
         case 11: REXCVAR_SET(renut_audio_reverb, !REXCVAR_GET(renut_audio_reverb)); break;
         case 12: {
+          static constexpr const char* kGyroModes[] = {"Off", "RS", "Always"};
+          const std::string cur_gm = REXCVAR_GET(renut_gyro_mode);
+          int idx = 1;
+          for (int i = 0; i < 3; ++i) {
+            if (cur_gm == kGyroModes[i]) { idx = i; break; }
+          }
+          idx = (idx + dir + 3) % 3;
+          REXCVAR_SET(renut_gyro_mode, std::string(kGyroModes[idx]));
+          break;
+        }
+        case 13: {
+          static constexpr const char* kGyroSens[] = {"Low", "Med", "High", "Ultra"};
+          const std::string cur_gs = REXCVAR_GET(renut_gyro_sens);
+          int idx = 1;
+          for (int i = 0; i < 4; ++i) {
+            if (cur_gs == kGyroSens[i]) { idx = i; break; }
+          }
+          idx = (idx + dir + 4) % 4;
+          REXCVAR_SET(renut_gyro_sens, std::string(kGyroSens[idx]));
+          break;
+        }
+        case 14: {
           const std::string cur_lvl = REXCVAR_GET(renut_force_level);
           int idx = 0;
           for (int i = 0; i < timeshift::telemetry::kCampaignLevelCount; ++i) {
@@ -1129,7 +1624,14 @@ void __wrap___imp__XamInputGetState(PPCContext& ctx, uint8_t* base) {
                       std::string(timeshift::telemetry::kCampaignLevels[idx].pak));
           break;
         }
-        case 13:
+        case 15:
+          if (press_a) {
+            timeshift::telemetry::g_menu_open.store(false, std::memory_order_relaxed);
+            timeshift::achievements::g_overlay_cursor.store(0, std::memory_order_relaxed);
+            timeshift::achievements::g_overlay_open.store(true, std::memory_order_release);
+          }
+          break;
+        case 16:
 #if defined(__SWITCH__)
           rex::cvar::SaveConfig("sdmc:/switch/timeshift/timeshift.toml");
 #else
@@ -1141,6 +1643,8 @@ void __wrap___imp__XamInputGetState(PPCContext& ctx, uint8_t* base) {
     }
 
     // Mask all gamepad input from the game while menu is open.
+    s_rs_aim_active = false;
+    s_aim_saw_zoom = false;
     std::memset(base + state_va + 4, 0, 12);
   } else {
     if (start_now && !s_start_hold_fired) {
@@ -1149,9 +1653,51 @@ void __wrap___imp__XamInputGetState(PPCContext& ctx, uint8_t* base) {
       buttons |= kBtnStart;
     }
     *reinterpret_cast<uint16_t*>(base + state_va + 4) = __builtin_bswap16(buttons);
+    if (REXCVAR_GET(renut_gyro_mode) == "RS") {
+      const float cur_fov = g_main_cam_fov_y.load(std::memory_order_relaxed);
+      const bool press_rs = (raw_buttons & kBtnRThumb) != 0 && (s_prev_buttons & kBtnRThumb) == 0;
+      const bool press_cancel =
+          (raw_buttons & (kBtnX | kBtnY)) != 0 && (s_prev_buttons & (kBtnX | kBtnY)) == 0;
+      if (press_rs) {
+        if (!s_rs_aim_active) {
+          s_rs_aim_active = true;
+          s_aim_enter_ms = now_ms;
+          s_pre_aim_fov_y = cur_fov;
+          s_aim_min_fov_y = cur_fov;
+          s_aim_saw_zoom = false;
+        } else {
+          s_rs_aim_active = false;
+          s_aim_saw_zoom = false;
+        }
+      } else if (s_rs_aim_active) {
+        if (press_cancel) {
+          s_rs_aim_active = false;
+          s_aim_saw_zoom = false;
+        } else if (cur_fov > 1.0f && s_pre_aim_fov_y > 1.0f) {
+          if (cur_fov < s_aim_min_fov_y) {
+            s_aim_min_fov_y = cur_fov;
+          }
+          const float zoom_drop = s_pre_aim_fov_y - s_aim_min_fov_y;
+          if (zoom_drop >= 2.0f) {
+            s_aim_saw_zoom = true;
+          }
+          if (s_aim_saw_zoom && (now_ms - s_aim_enter_ms) >= 180 &&
+              (cur_fov >= s_pre_aim_fov_y - 1.5f ||
+               cur_fov >= s_aim_min_fov_y + zoom_drop * 0.70f)) {
+            s_rs_aim_active = false;
+            s_aim_saw_zoom = false;
+          }
+        }
+      }
+    } else {
+      s_rs_aim_active = false;
+      s_aim_saw_zoom = false;
+    }
+    ApplySwitchGyroToRightStick(base, state_va, s_rs_aim_active);
   }
 
   s_prev_buttons = raw_buttons;
+  s_prev_nav = nav_buttons;
 }
 
 uint32_t rex_gpu_abi_version(void) {

@@ -17,9 +17,15 @@
 #include "renut_engine/gpu/backend/video.h"
 #if defined(TIMESHIFT_RECOMP)
 #include <rex/cvar.h>
+#include "achievement_overlay_bridge.h"
 #include "perf_breakdown.h"
+#include <deque>
+#include <unordered_map>
 #if defined(__SWITCH__)
 #include <switch.h>
+#define STBTT_STATIC
+#define STB_TRUETYPE_IMPLEMENTATION
+#include "imstb_truetype.h"
 #endif
 #endif
 
@@ -48,6 +54,8 @@ REXCVAR_DECLARE(bool, renut_skip_orig_d3d);
 REXCVAR_DECLARE(bool, renut_deko3d_zcull);
 REXCVAR_DECLARE(bool, renut_deko3d_depth_compression);
 REXCVAR_DECLARE(bool, renut_audio_reverb);
+REXCVAR_DECLARE(std::string, renut_gyro_mode);
+REXCVAR_DECLARE(std::string, renut_gyro_sens);
 REXCVAR_DECLARE(std::string, renut_force_level);
 #endif
 
@@ -117,6 +125,28 @@ struct Resources {
   std::unique_ptr<plume::RenderTexture> font;
   std::unique_ptr<plume::RenderTextureView> font_view;
   uint32_t font_slot = kInvalidDescriptor;
+
+  struct AchIconSlot {
+    std::unique_ptr<plume::RenderTexture> tex;
+    std::unique_ptr<plume::RenderTextureView> view;
+    uint32_t slot = kInvalidDescriptor;
+    bool failed = false;
+  };
+  std::unordered_map<uint32_t, AchIconSlot> ach_icons;
+
+#if defined(__SWITCH__)
+  bool ttf_attempted = false;
+  bool ttf_ready = false;
+  std::unique_ptr<plume::RenderTexture> ttf_tex;
+  std::unique_ptr<plume::RenderTextureView> ttf_view;
+  uint32_t ttf_slot = kInvalidDescriptor;
+  float ttf_ascent = 17.0f;
+  float ttf_line_h = 22.0f;
+  stbtt_packedchar ttf_ascii[95]{};
+  stbtt_packedchar ttf_latin1[96]{};
+  stbtt_packedchar ttf_punct[6]{};
+  stbtt_packedchar ttf_cyr[82]{};
+#endif
 #endif
 };
 Resources &GetResources() {
@@ -425,7 +455,16 @@ void DrawFpsHudLocked(plume::RenderCommandList *cmd, plume::RenderFramebuffer *f
     const bool fsr_on = (fsr_cfg != "Off" && !fsr_cfg.empty());
     const bool cap_off = (fps_cap == "Off");
     const bool rev_on = REXCVAR_GET(renut_audio_reverb);
-    const Row rows[14] = {
+    const std::string &gyro_mode = REXCVAR_GET(renut_gyro_mode);
+    char gyro_mode_upper[10] = {};
+    for (size_t i = 0; i < gyro_mode.size() && i < 9; ++i)
+      gyro_mode_upper[i] = (gyro_mode[i] >= 'a' && gyro_mode[i] <= 'z') ? char(gyro_mode[i] - 32) : gyro_mode[i];
+    const bool gyro_on = (gyro_mode != "Off" && !gyro_mode.empty());
+    const std::string &gyro_sens = REXCVAR_GET(renut_gyro_sens);
+    char gyro_sens_upper[10] = {};
+    for (size_t i = 0; i < gyro_sens.size() && i < 9; ++i)
+      gyro_sens_upper[i] = (gyro_sens[i] >= 'a' && gyro_sens[i] <= 'z') ? char(gyro_sens[i] - 32) : gyro_sens[i];
+    const Row rows[17] = {
         {"FPS HUD", REXCVAR_GET(renut_fps_overlay) ? "ON" : "OFF", REXCVAR_GET(renut_fps_overlay) ? col_on : col_off},
         {"FPS LOCK", cap_upper[0] ? cap_upper : "30", cap_off ? col_off : col_on},
         {"RESOLUTION", res_buf[0] ? res_buf : "AUTO", col_val},
@@ -438,7 +477,10 @@ void DrawFpsHudLocked(plume::RenderCommandList *cmd, plume::RenderFramebuffer *f
         {"ZCULL RST", REXCVAR_GET(renut_deko3d_zcull) ? "ON" : "OFF", REXCVAR_GET(renut_deko3d_zcull) ? col_on : col_off},
         {"DEPTH CMP RST", REXCVAR_GET(renut_deko3d_depth_compression) ? "ON" : "OFF", REXCVAR_GET(renut_deko3d_depth_compression) ? col_on : col_off},
         {"AUDIO REVERB", rev_on ? "ON" : "OFF", rev_on ? col_on : col_off},
+        {"GYRO AIM", gyro_mode_upper[0] ? gyro_mode_upper : "RS", gyro_on ? col_on : col_off},
+        {"GYRO SENS", gyro_sens_upper[0] ? gyro_sens_upper : "MED", col_val},
         {"LEVEL JUMP", lvl_label, lvl_active ? col_on : col_dim},
+        {"ACHIEVEMENTS", "VIEW", col_val},
         {"SAVE CONFIG", just_saved ? "SAVED" : "APPLY", just_saved ? col_on : col_val},
     };
 
@@ -446,7 +488,7 @@ void DrawFpsHudLocked(plume::RenderCommandList *cmd, plume::RenderFramebuffer *f
     const float pad_x = 12.0f * scale;
     const float pad_y = 10.0f * scale;
     const float box_w = 240.0f * scale;
-    const float box_h = pad_y * 2.0f + row_h * 16.2f;
+    const float box_h = pad_y * 2.0f + row_h * 19.2f;
     const float box_x = std::floor((float(width) - box_w) * 0.5f);
     const float box_y = std::floor((float(height) - box_h) * 0.5f);
 
@@ -461,7 +503,7 @@ void DrawFpsHudLocked(plume::RenderCommandList *cmd, plume::RenderFramebuffer *f
     const char *title = "RENUT GRAPHICS MENU";
     emit_str_at(box_x + pad_x, box_y + pad_y, title, std::strlen(title), accent);
 
-    for (int i = 0; i < 14; ++i) {
+    for (int i = 0; i < 17; ++i) {
       const float ry = box_y + pad_y + float(i + 1) * row_h + 2.0f * scale;
       if (i == cursor)
         AppendQuad(bg_verts, box_x + 4.0f * scale, ry - 2.0f * scale, box_x + box_w - 4.0f * scale,
@@ -512,6 +554,537 @@ void DrawFpsHudLocked(plume::RenderCommandList *cmd, plume::RenderFramebuffer *f
   push.sampler_index = kPointClampSamplerSlot;
   cmd->setGraphicsPushConstants(0, &push, 0, sizeof(push));
   cmd->drawInstanced(uint32_t(text_verts.size()), 1, 0, 0);
+}
+
+#if defined(__SWITCH__)
+constexpr int kAchTtfAtlasW = 512;
+constexpr int kAchTtfAtlasH = 512;
+constexpr float kAchTtfBasePx = 22.0f;
+
+bool EnsureAchTtfLocked() {
+  Resources &r = GetResources();
+  if (r.ttf_attempted)
+    return r.ttf_ready;
+  r.ttf_attempted = true;
+
+  if (R_FAILED(plInitialize(PlServiceType_User)))
+    return false;
+
+  PlFontData font_data{};
+  if (R_FAILED(plGetSharedFontByType(&font_data, PlSharedFontType_Standard)) ||
+      !font_data.address || font_data.size == 0) {
+    plExit();
+    return false;
+  }
+
+  const unsigned char *ttf = static_cast<const unsigned char *>(font_data.address);
+  std::vector<unsigned char> alpha(size_t(kAchTtfAtlasW) * kAchTtfAtlasH, 0);
+  stbtt_pack_context pc{};
+  if (!stbtt_PackBegin(&pc, alpha.data(), kAchTtfAtlasW, kAchTtfAtlasH, 0, 1, nullptr)) {
+    plExit();
+    return false;
+  }
+  stbtt_PackSetOversampling(&pc, 1, 1);
+  stbtt_PackSetSkipMissingCodepoints(&pc, 1);
+
+  stbtt_pack_range ranges[4]{};
+  ranges[0].font_size = kAchTtfBasePx;
+  ranges[0].first_unicode_codepoint_in_range = 0x20;
+  ranges[0].num_chars = 95;
+  ranges[0].chardata_for_range = r.ttf_ascii;
+
+  ranges[1].font_size = kAchTtfBasePx;
+  ranges[1].first_unicode_codepoint_in_range = 0xA0;
+  ranges[1].num_chars = 96;
+  ranges[1].chardata_for_range = r.ttf_latin1;
+
+  ranges[2].font_size = kAchTtfBasePx;
+  ranges[2].first_unicode_codepoint_in_range = 0x2018;
+  ranges[2].num_chars = 6;
+  ranges[2].chardata_for_range = r.ttf_punct;
+
+  ranges[3].font_size = kAchTtfBasePx;
+  ranges[3].first_unicode_codepoint_in_range = 0x0400;
+  ranges[3].num_chars = 82;
+  ranges[3].chardata_for_range = r.ttf_cyr;
+
+  const int ok = stbtt_PackFontRanges(&pc, ttf, 0, ranges, 4);
+  float asc = 0.0f, desc = 0.0f, gap = 0.0f;
+  stbtt_GetScaledFontVMetrics(ttf, 0, kAchTtfBasePx, &asc, &desc, &gap);
+  stbtt_PackEnd(&pc);
+  plExit();
+
+  if (!ok)
+    return false;
+
+  r.ttf_ascent = asc;
+  r.ttf_line_h = (asc - desc + gap) > 1.0f ? (asc - desc + gap) : (kAchTtfBasePx * 1.15f);
+
+  std::vector<uint8_t> rgba(size_t(kAchTtfAtlasW) * kAchTtfAtlasH * 4, 255);
+  for (size_t i = 0; i < alpha.size(); ++i) {
+    rgba[i * 4 + 3] = alpha[i];
+  }
+  if (!CreateUploadedTexture(kAchTtfAtlasW, kAchTtfAtlasH, rgba.data(), r.ttf_tex, r.ttf_view,
+                             r.ttf_slot)) {
+    return false;
+  }
+  r.ttf_ready = true;
+  return true;
+}
+
+uint32_t NextUtf8Codepoint(const char *&p, const char *end) {
+  const unsigned char c0 = static_cast<unsigned char>(*p++);
+  if (c0 < 0x80)
+    return c0;
+  if ((c0 & 0xE0) == 0xC0 && p < end) {
+    const unsigned char c1 = static_cast<unsigned char>(*p++);
+    return ((uint32_t(c0 & 0x1F) << 6) | uint32_t(c1 & 0x3F));
+  }
+  if ((c0 & 0xF0) == 0xE0 && p + 1 < end) {
+    const unsigned char c1 = static_cast<unsigned char>(*p++);
+    const unsigned char c2 = static_cast<unsigned char>(*p++);
+    return ((uint32_t(c0 & 0x0F) << 12) | (uint32_t(c1 & 0x3F) << 6) | uint32_t(c2 & 0x3F));
+  }
+  if ((c0 & 0xF8) == 0xF0 && p + 2 < end) {
+    p += 3;
+    return '?';
+  }
+  return '?';
+}
+
+const stbtt_packedchar *LookupPackedGlyph(const Resources &r, uint32_t cp, int &out_idx) {
+  if (cp >= 0x20 && cp < 0x20 + 95) {
+    out_idx = int(cp - 0x20);
+    return r.ttf_ascii;
+  }
+  if (cp >= 0xA0 && cp < 0xA0 + 96) {
+    out_idx = int(cp - 0xA0);
+    return r.ttf_latin1;
+  }
+  if (cp >= 0x2018 && cp < 0x2018 + 6) {
+    out_idx = int(cp - 0x2018);
+    return r.ttf_punct;
+  }
+  if (cp >= 0x0400 && cp < 0x0400 + 82) {
+    out_idx = int(cp - 0x0400);
+    return r.ttf_cyr;
+  }
+  out_idx = int('?' - 0x20);
+  return r.ttf_ascii;
+}
+
+float MeasureTtfWidth(const Resources &r, const char *str, size_t len, float font_scale) {
+  float x = 0.0f;
+  const char *p = str;
+  const char *end = str + len;
+  while (p < end) {
+    const uint32_t cp = NextUtf8Codepoint(p, end);
+    if (cp == '\n' || cp == '\r')
+      continue;
+    int idx = 0;
+    const stbtt_packedchar *arr = LookupPackedGlyph(r, cp, idx);
+    x += arr[idx].xadvance * font_scale;
+  }
+  return x;
+}
+
+void EmitTtfLine(std::vector<rex::ui::ImmediateVertex> &verts, const Resources &r, float x, float y,
+                 const char *str, size_t len, float font_scale, uint32_t col) {
+  float xpos = 0.0f;
+  float ypos = 0.0f;
+  const float base_y = y + r.ttf_ascent * font_scale;
+  const char *p = str;
+  const char *end = str + len;
+  while (p < end) {
+    const uint32_t cp = NextUtf8Codepoint(p, end);
+    if (cp == '\n' || cp == '\r')
+      continue;
+    int idx = 0;
+    const stbtt_packedchar *arr = LookupPackedGlyph(r, cp, idx);
+    stbtt_aligned_quad q{};
+    stbtt_GetPackedQuad(arr, kAchTtfAtlasW, kAchTtfAtlasH, idx, &xpos, &ypos, &q, 0);
+    const float x0 = x + q.x0 * font_scale;
+    const float y0 = base_y + q.y0 * font_scale;
+    const float x1 = x + q.x1 * font_scale;
+    const float y1 = base_y + q.y1 * font_scale;
+    AppendQuad(verts, x0, y0, x1, y1, q.s0, q.t0, q.s1, q.t1, col);
+  }
+}
+
+void EmitTtfWrapped(std::vector<rex::ui::ImmediateVertex> &verts, const Resources &r, float x,
+                    float y, float max_w, int max_lines, const std::string &text, float font_scale,
+                    uint32_t col) {
+  if (text.empty() || max_lines <= 0)
+    return;
+  const float line_step = r.ttf_line_h * font_scale;
+  size_t pos = 0;
+  int line_idx = 0;
+  while (pos < text.size() && line_idx < max_lines) {
+    while (pos < text.size() && (text[pos] == ' ' || text[pos] == '\n' || text[pos] == '\r'))
+      ++pos;
+    if (pos >= text.size())
+      break;
+    size_t best_end = pos;
+    size_t scan = pos;
+    while (scan < text.size()) {
+      size_t word_end = text.find(' ', scan);
+      if (word_end == std::string::npos)
+        word_end = text.size();
+      const float w = MeasureTtfWidth(r, text.data() + pos, word_end - pos, font_scale);
+      if (w <= max_w || best_end == pos) {
+        best_end = word_end;
+        scan = (word_end < text.size()) ? (word_end + 1) : text.size();
+      } else {
+        break;
+      }
+    }
+    EmitTtfLine(verts, r, x, y + float(line_idx) * line_step, text.data() + pos, best_end - pos,
+                font_scale, col);
+    pos = best_end;
+    ++line_idx;
+  }
+}
+#endif
+
+uint32_t GetAchIconSlotLocked(uint32_t image_id) {
+  if (image_id == 0)
+    return kInvalidDescriptor;
+  Resources &r = GetResources();
+  auto it = r.ach_icons.find(image_id);
+  if (it != r.ach_icons.end())
+    return it->second.failed ? kInvalidDescriptor : it->second.slot;
+
+  Resources::AchIconSlot entry;
+  entry.failed = true;
+  auto decode_fn = timeshift::achievements::g_decode_png_fn.load(std::memory_order_acquire);
+  std::vector<uint8_t> png_bytes;
+  if (decode_fn && timeshift::achievements::CopyIconBytes(image_id, png_bytes)) {
+    uint32_t iw = 0, ih = 0;
+    std::vector<uint8_t> rgba;
+    if (decode_fn(png_bytes.data(), png_bytes.size(), &iw, &ih, &rgba) && iw > 0 && ih > 0 &&
+        CreateUploadedTexture(iw, ih, rgba.data(), entry.tex, entry.view, entry.slot)) {
+      entry.failed = false;
+    }
+  }
+  const uint32_t slot = entry.failed ? kInvalidDescriptor : entry.slot;
+  r.ach_icons.emplace(image_id, std::move(entry));
+  return slot;
+}
+
+void DrawAchievementsLocked(plume::RenderCommandList *cmd, plume::RenderFramebuffer *framebuffer,
+                            uint32_t width, uint32_t height) {
+  struct ActiveToast {
+    timeshift::achievements::AchievementToast data;
+    uint64_t start_ms = 0;
+  };
+  static std::deque<ActiveToast> s_toasts;
+
+  const bool overlay_open = timeshift::achievements::g_overlay_open.load(std::memory_order_acquire);
+  const bool toast_pending = timeshift::achievements::g_toast_pending.load(std::memory_order_acquire);
+  if (!overlay_open && !toast_pending && s_toasts.empty())
+    return;
+
+  Resources &r = GetResources();
+  if (r.white_slot == kInvalidDescriptor)
+    return;
+
+  const uint64_t now_ms =
+      static_cast<uint64_t>(timeshift::telemetry::TicksToMs(timeshift::telemetry::NowTicks()));
+
+  if (toast_pending) {
+    std::vector<timeshift::achievements::AchievementToast> incoming;
+    timeshift::achievements::PopPendingToasts(incoming);
+    for (auto &t : incoming) {
+      s_toasts.push_back({std::move(t), 0});
+    }
+  }
+
+  while (!s_toasts.empty()) {
+    if (s_toasts.front().start_ms == 0)
+      s_toasts.front().start_ms = now_ms;
+    if (now_ms - s_toasts.front().start_ms >= 4500ull) {
+      s_toasts.pop_front();
+    } else {
+      break;
+    }
+  }
+
+  if (!overlay_open && s_toasts.empty())
+    return;
+
+#if defined(__SWITCH__)
+  if (!EnsureAchTtfLocked())
+    return;
+#else
+  return;
+#endif
+
+  static std::vector<rex::ui::ImmediateVertex> bg_verts;
+  static std::vector<rex::ui::ImmediateVertex> text_verts;
+  struct IconDraw {
+    float x0, y0, x1, y1;
+    uint32_t slot;
+    uint32_t color;
+    plume::RenderRect scissor;
+  };
+  static std::vector<IconDraw> icon_draws;
+  static std::vector<rex::ui::ImmediateVertex> icon_verts;
+  bg_verts.clear();
+  text_verts.clear();
+  icon_draws.clear();
+
+  const float ui_scale = float(height) / 720.0f;
+  const plume::RenderRect full_scissor(0, 0, int32_t(width), int32_t(height));
+
+  if (overlay_open) {
+    static uint64_t s_catalog_ver = 0;
+    static std::vector<timeshift::achievements::AchievementEntry> s_catalog;
+    timeshift::achievements::SnapshotCatalog(s_catalog_ver, s_catalog);
+
+    const int total = int(s_catalog.size());
+    int unlocked_cnt = 0;
+    uint32_t earned_gs = 0;
+    uint32_t total_gs = 0;
+    for (const auto &it : s_catalog) {
+      total_gs += it.gamerscore;
+      if (it.unlocked) {
+        ++unlocked_cnt;
+        earned_gs += it.gamerscore;
+      }
+    }
+
+    int cursor = timeshift::achievements::g_overlay_cursor.load(std::memory_order_relaxed);
+    if (total > 0)
+      cursor = std::clamp(cursor, 0, total - 1);
+    else
+      cursor = 0;
+
+    const float panel_w = 880.0f * ui_scale;
+    const float panel_h = 590.0f * ui_scale;
+    const float panel_x = std::floor((float(width) - panel_w) * 0.5f);
+    const float panel_y = std::floor((float(height) - panel_h) * 0.5f);
+    const float pad = 20.0f * ui_scale;
+
+    const uint32_t col_bg = PackRGBA(12, 16, 24, 238);
+    const uint32_t col_hdr_bg = PackRGBA(18, 25, 38, 245);
+    const uint32_t col_accent = PackRGBA(58, 196, 102, 255);
+    const uint32_t col_gold = PackRGBA(255, 208, 72, 255);
+    const uint32_t col_white = PackRGBA(240, 244, 252, 255);
+    const uint32_t col_dim = PackRGBA(160, 172, 190, 255);
+    const uint32_t col_row_sel = PackRGBA(42, 74, 122, 210);
+    const uint32_t col_row_unl = PackRGBA(24, 48, 36, 155);
+    const uint32_t col_row_lck = PackRGBA(20, 25, 35, 130);
+    const uint32_t col_bar_bg = PackRGBA(34, 42, 56, 255);
+
+    AppendQuad(bg_verts, panel_x, panel_y, panel_x + panel_w, panel_y + panel_h, 0, 0, 1, 1, col_bg);
+    AppendQuad(bg_verts, panel_x, panel_y, panel_x + panel_w, panel_y + 84.0f * ui_scale, 0, 0, 1, 1,
+               col_hdr_bg);
+    AppendQuad(bg_verts, panel_x, panel_y, panel_x + panel_w, panel_y + 4.0f * ui_scale, 0, 0, 1, 1,
+               col_accent);
+
+    const float title_scale = 1.05f * ui_scale;
+    const float sub_scale = 0.85f * ui_scale;
+    const char *hdr_title = "ACHIEVEMENTS";
+    EmitTtfLine(text_verts, r, panel_x + pad, panel_y + 14.0f * ui_scale, hdr_title,
+                std::strlen(hdr_title), title_scale, col_white);
+
+    char summary[96];
+    std::snprintf(summary, sizeof(summary), "%d / %d Unlocked    %uG / %uG", unlocked_cnt, total,
+                  earned_gs, total_gs);
+    const float sum_w = MeasureTtfWidth(r, summary, std::strlen(summary), sub_scale);
+    EmitTtfLine(text_verts, r, panel_x + panel_w - pad - sum_w, panel_y + 18.0f * ui_scale, summary,
+                std::strlen(summary), sub_scale, col_gold);
+
+    const float bar_x = panel_x + pad;
+    const float bar_y = panel_y + 52.0f * ui_scale;
+    const float bar_w = panel_w - 2.0f * pad;
+    const float bar_h = 8.0f * ui_scale;
+    AppendQuad(bg_verts, bar_x, bar_y, bar_x + bar_w, bar_y + bar_h, 0, 0, 1, 1, col_bar_bg);
+    if (total > 0 && unlocked_cnt > 0) {
+      const float frac = std::clamp(float(unlocked_cnt) / float(total), 0.0f, 1.0f);
+      AppendQuad(bg_verts, bar_x, bar_y, bar_x + bar_w * frac, bar_y + bar_h, 0, 0, 1, 1,
+                 col_accent);
+    }
+
+    const float list_y = panel_y + 94.0f * ui_scale;
+    const float list_h = panel_h - 134.0f * ui_scale;
+    constexpr int kVisibleRows = 6;
+    const float row_gap = 6.0f * ui_scale;
+    const float row_h = std::floor((list_h - row_gap * float(kVisibleRows - 1)) / float(kVisibleRows));
+
+    int first_idx = 0;
+    if (total > kVisibleRows) {
+      first_idx = std::clamp(cursor - kVisibleRows / 2, 0, total - kVisibleRows);
+    }
+
+    const plume::RenderRect list_scissor(
+        int32_t(panel_x + pad), int32_t(list_y), int32_t(panel_x + panel_w - pad),
+        int32_t(list_y + list_h));
+
+    const float icon_sz = row_h - 14.0f * ui_scale;
+    const float row_title_scale = 0.88f * ui_scale;
+    const float row_desc_scale = 0.72f * ui_scale;
+
+    for (int vis = 0; vis < kVisibleRows && (first_idx + vis) < total; ++vis) {
+      const int idx = first_idx + vis;
+      const auto &item = s_catalog[size_t(idx)];
+      const float ry = list_y + float(vis) * (row_h + row_gap);
+      const float rx = panel_x + pad;
+      const float rw = panel_w - 2.0f * pad;
+      const bool selected = (idx == cursor);
+
+      const uint32_t row_bg = selected ? col_row_sel : (item.unlocked ? col_row_unl : col_row_lck);
+      AppendQuad(bg_verts, rx, ry, rx + rw, ry + row_h, 0, 0, 1, 1, row_bg);
+      if (selected) {
+        AppendQuad(bg_verts, rx, ry, rx + 4.0f * ui_scale, ry + row_h, 0, 0, 1, 1,
+                   item.unlocked ? col_accent : col_gold);
+      }
+
+      const float ix = rx + 10.0f * ui_scale;
+      const float iy = ry + std::floor((row_h - icon_sz) * 0.5f);
+      const uint32_t islot = GetAchIconSlotLocked(item.image_id);
+      if (islot != kInvalidDescriptor) {
+        const uint32_t itint = item.unlocked ? PackRGBA(255, 255, 255, 255)
+                                             : PackRGBA(110, 118, 130, 165);
+        icon_draws.push_back({ix, iy, ix + icon_sz, iy + icon_sz, islot, itint, list_scissor});
+      } else {
+        AppendQuad(bg_verts, ix, iy, ix + icon_sz, iy + icon_sz, 0, 0, 1, 1, col_bar_bg);
+      }
+
+      const float tx = ix + icon_sz + 14.0f * ui_scale;
+      const float right_pad = 130.0f * ui_scale;
+      const float max_tw = std::max(80.0f * ui_scale, rw - (tx - rx) - right_pad);
+
+      EmitTtfWrapped(text_verts, r, tx, ry + 7.0f * ui_scale, max_tw, 1, item.label,
+                     row_title_scale, item.unlocked ? col_white : col_dim);
+
+      const std::string &desc =
+          item.unlocked ? item.description
+                        : (item.locked_description.empty() ? item.description : item.locked_description);
+      EmitTtfWrapped(text_verts, r, tx, ry + 31.0f * ui_scale, rw - (tx - rx) - 16.0f * ui_scale, 2,
+                     desc, row_desc_scale, item.unlocked ? PackRGBA(210, 224, 215, 255) : col_dim);
+
+      char badge[32];
+      std::snprintf(badge, sizeof(badge), "%s  %uG", item.unlocked ? "[OK]" : "[--]",
+                    item.gamerscore);
+      const float bw = MeasureTtfWidth(r, badge, std::strlen(badge), row_title_scale);
+      EmitTtfLine(text_verts, r, rx + rw - 12.0f * ui_scale - bw, ry + 7.0f * ui_scale, badge,
+                  std::strlen(badge), row_title_scale, item.unlocked ? col_accent : col_gold);
+    }
+
+    const char *footer = "D-PAD / STICK: Scroll    L / R: Page    B / +: Close";
+    EmitTtfLine(text_verts, r, panel_x + pad, panel_y + panel_h - 30.0f * ui_scale, footer,
+                std::strlen(footer), 0.76f * ui_scale, col_dim);
+  }
+
+  if (!s_toasts.empty()) {
+    const ActiveToast &t = s_toasts.front();
+    const float age = float(now_ms - t.start_ms) * 0.001f;
+    float alpha = 1.0f;
+    if (age < 0.25f)
+      alpha = age / 0.25f;
+    else if (age > 4.0f)
+      alpha = (4.5f - age) / 0.5f;
+    alpha = std::clamp(alpha, 0.0f, 1.0f);
+    const uint8_t a8 = static_cast<uint8_t>(alpha * 255.0f);
+    const uint8_t bg_a = static_cast<uint8_t>(alpha * 232.0f);
+
+    const float tw = 400.0f * ui_scale;
+    const float th = 82.0f * ui_scale;
+    const float tx = float(width) - tw - 24.0f * ui_scale;
+    const float ty = float(height) - th - 24.0f * ui_scale;
+
+    AppendQuad(bg_verts, tx, ty, tx + tw, ty + th, 0, 0, 1, 1, PackRGBA(14, 20, 30, bg_a));
+    AppendQuad(bg_verts, tx, ty, tx + 5.0f * ui_scale, ty + th, 0, 0, 1, 1,
+               PackRGBA(58, 196, 102, a8));
+
+    const float icon_sz = 56.0f * ui_scale;
+    const float ix = tx + 16.0f * ui_scale;
+    const float iy = ty + std::floor((th - icon_sz) * 0.5f);
+    const uint32_t islot = GetAchIconSlotLocked(t.data.image_id);
+    if (islot != kInvalidDescriptor) {
+      icon_draws.push_back(
+          {ix, iy, ix + icon_sz, iy + icon_sz, islot, PackRGBA(255, 255, 255, a8), full_scissor});
+    } else {
+      AppendQuad(bg_verts, ix, iy, ix + icon_sz, iy + icon_sz, 0, 0, 1, 1,
+                 PackRGBA(36, 48, 64, bg_a));
+    }
+
+    const float text_x = ix + icon_sz + 14.0f * ui_scale;
+    const char *hdr = "Achievement Unlocked";
+    EmitTtfLine(text_verts, r, text_x, ty + 11.0f * ui_scale, hdr, std::strlen(hdr),
+                0.78f * ui_scale, PackRGBA(110, 240, 145, a8));
+
+    char title_buf[128];
+    std::snprintf(title_buf, sizeof(title_buf), "%s (%uG)", t.data.label.c_str(),
+                  t.data.gamerscore);
+    EmitTtfWrapped(text_verts, r, text_x, ty + 35.0f * ui_scale,
+                   tw - (text_x - tx) - 12.0f * ui_scale, 2, std::string(title_buf),
+                   0.80f * ui_scale, PackRGBA(244, 248, 255, a8));
+  }
+
+  UploadRing &uploads = Video::UploadsLocked();
+  cmd->setFramebuffer(framebuffer);
+  cmd->setViewports(plume::RenderViewport(0.0f, 0.0f, float(width), float(height)));
+  cmd->setScissors(full_scissor);
+  cmd->setGraphicsPipelineLayout(State().utility_layout.get());
+  cmd->setGraphicsDescriptorSet(State().texture_set.get(), 0);
+  cmd->setGraphicsDescriptorSet(State().sampler_set.get(), 1);
+  cmd->setPipeline(r.triangles.get());
+
+  UtilityPush push{};
+  push.scale[0] = 2.0f / float(width);
+  push.scale[1] = -2.0f / float(height);
+  push.translate[0] = -1.0f;
+  push.translate[1] = 1.0f;
+
+  if (!bg_verts.empty()) {
+    const UploadAllocation bg_alloc =
+        uploads.Upload(bg_verts.data(), sizeof(rex::ui::ImmediateVertex) * bg_verts.size(), 16);
+    if (bg_alloc) {
+      const plume::RenderVertexBufferView bg_view(bg_alloc.ref, bg_alloc.size);
+      cmd->setVertexBuffers(0, &bg_view, 1, &kVertexSlot);
+      push.texture_index = r.white_slot;
+      push.sampler_index = kPointClampSamplerSlot;
+      cmd->setGraphicsPushConstants(0, &push, 0, sizeof(push));
+      cmd->drawInstanced(uint32_t(bg_verts.size()), 1, 0, 0);
+    }
+  }
+
+  if (!icon_draws.empty()) {
+    icon_verts.clear();
+    icon_verts.reserve(icon_draws.size() * 6);
+    for (const auto &ic : icon_draws) {
+      AppendQuad(icon_verts, ic.x0, ic.y0, ic.x1, ic.y1, 0.0f, 0.0f, 1.0f, 1.0f, ic.color);
+    }
+    const UploadAllocation ic_alloc =
+        uploads.Upload(icon_verts.data(), sizeof(rex::ui::ImmediateVertex) * icon_verts.size(), 16);
+    if (ic_alloc) {
+      const plume::RenderVertexBufferView ic_view(ic_alloc.ref, ic_alloc.size);
+      cmd->setVertexBuffers(0, &ic_view, 1, &kVertexSlot);
+      push.sampler_index = kLinearClampSamplerSlot;
+      for (size_t i = 0; i < icon_draws.size(); ++i) {
+        cmd->setScissors(icon_draws[i].scissor);
+        push.texture_index = icon_draws[i].slot;
+        cmd->setGraphicsPushConstants(0, &push, 0, sizeof(push));
+        cmd->drawInstanced(6, 1, uint32_t(i * 6), 0);
+      }
+      cmd->setScissors(full_scissor);
+    }
+  }
+
+  if (!text_verts.empty()) {
+    const UploadAllocation txt_alloc =
+        uploads.Upload(text_verts.data(), sizeof(rex::ui::ImmediateVertex) * text_verts.size(), 16);
+    if (txt_alloc) {
+      const plume::RenderVertexBufferView txt_view(txt_alloc.ref, txt_alloc.size);
+      cmd->setVertexBuffers(0, &txt_view, 1, &kVertexSlot);
+      push.texture_index = r.ttf_slot;
+      push.sampler_index = kLinearClampSamplerSlot;
+      cmd->setGraphicsPushConstants(0, &push, 0, sizeof(push));
+      cmd->drawInstanced(uint32_t(text_verts.size()), 1, 0, 0);
+    }
+  }
 }
 #endif
 
@@ -716,6 +1289,7 @@ void OverlayDrawer::DrawLatestLocked(plume::RenderCommandList *cmd,
     return;
   if (!frame || frame->draws.empty() || !frame->width || !frame->height) {
     DrawFpsHudLocked(cmd, framebuffer, width, height);
+    DrawAchievementsLocked(cmd, framebuffer, width, height);
     return;
   }
 #else
@@ -793,6 +1367,7 @@ void OverlayDrawer::DrawLatestLocked(plume::RenderCommandList *cmd,
   cmd->setScissors(plume::RenderRect(0, 0, int32_t(width), int32_t(height)));
 #if defined(TIMESHIFT_RECOMP)
   DrawFpsHudLocked(cmd, framebuffer, width, height);
+  DrawAchievementsLocked(cmd, framebuffer, width, height);
 #endif
 }
 

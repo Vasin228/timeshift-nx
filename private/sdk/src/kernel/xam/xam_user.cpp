@@ -348,8 +348,15 @@ u32 XamUserWriteProfileSettings_entry(u32 title_id, u32 user_index, u32 setting_
           // Data pointer was NULL, so just fill with zeroes
           bytes.resize(binary_size, 0);
         }
-        user_profile->AddSetting(
-            std::make_unique<xam::UserProfile::BinarySetting>(setting.setting_id, bytes));
+        if (!user_profile->AddSetting(
+                std::make_unique<xam::UserProfile::BinarySetting>(setting.setting_id, bytes))) {
+          if (overlapped) {
+            REX_KERNEL_STATE()->CompleteOverlappedImmediate(overlapped.guest_address(),
+                                                            X_ERROR_FUNCTION_FAILED);
+            return X_ERROR_IO_PENDING;
+          }
+          return X_ERROR_FUNCTION_FAILED;
+        }
       } break;
       case UserProfile::Setting::Type::WSTRING:
       case UserProfile::Setting::Type::DOUBLE:
@@ -640,8 +647,12 @@ u32 XamUserCreateAchievementEnumerator_entry(u32 title_id, u32 user_index, u32 x
   // Prefer the runtime store (populated from TOML or XDBF at boot) so that
   // dev-edited labels/descriptions are visible to the game's own queries.
   const auto store = ks->loaded_achievements();
+  size_t item_index = 0;
   if (!store.empty()) {
     for (const auto& info : store) {
+      if (item_index++ < offset) {
+        continue;
+      }
       auto item = XStaticAchievementEnumerator::AchievementDetails{
           info.id,
           rex::string::to_utf16(info.label),
@@ -660,6 +671,9 @@ u32 XamUserCreateAchievementEnumerator_entry(u32 title_id, u32 user_index, u32 x
       const XLanguage language =
           db.GetExistingLanguage(static_cast<XLanguage>(REXCVAR_GET(user_language)));
       for (const util::XdbfAchievementTableEntry& entry : db.GetAchievements()) {
+        if (item_index++ < offset) {
+          continue;
+        }
         auto item = XStaticAchievementEnumerator::AchievementDetails{
             entry.id,
             rex::string::to_utf16(db.GetStringTableEntry(language, entry.label_id)),

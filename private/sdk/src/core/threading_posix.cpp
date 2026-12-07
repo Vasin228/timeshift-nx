@@ -350,13 +350,15 @@ class PosixConditionBase {
                         ? std::chrono::steady_clock::time_point::max()
                         : start_time + timeout;
 
+    std::vector<std::unique_lock<std::mutex>> locks;
+    locks.reserve(handles.size());
+
     while (true) {
       size_t first_signaled = std::numeric_limits<size_t>::max();
       bool condition_met = false;
       bool all_locked = true;
 
-      std::vector<std::unique_lock<std::mutex>> locks;
-      locks.reserve(handles.size());
+      locks.clear();
 
       for (size_t i = 0; i < handles.size(); ++i) {
 #if REX_PLATFORM_LINUX
@@ -530,8 +532,8 @@ class PosixCondition<Mutant> : public PosixConditionBase {
   bool Signal() override { return Release(); }
 
   bool Release() {
+    auto lock = std::unique_lock<std::mutex>(mutex_);
     if (owner_ == std::this_thread::get_id() && count_ > 0) {
-      auto lock = std::unique_lock<std::mutex>(mutex_);
       --count_;
       // Free to be acquired by another thread
       if (count_ == 0) {
@@ -1055,15 +1057,16 @@ class PosixCondition<Thread> : public PosixConditionBase {
   inline void post_execution() override {
     if (thread_) {
       pthread_join(thread_, nullptr);
-    }
+      thread_ = 0;
 #if defined(__APPLE__)
-    if (suspend_sem_ != SEM_FAILED) {
-      sem_close(suspend_sem_);
-      suspend_sem_ = SEM_FAILED;
-    }
+      if (suspend_sem_ != SEM_FAILED) {
+        sem_close(suspend_sem_);
+        suspend_sem_ = SEM_FAILED;
+      }
 #else
-    sem_destroy(&suspend_sem_);
+      sem_destroy(&suspend_sem_);
 #endif
+    }
   }
   pthread_t thread_;
   bool signaled_;

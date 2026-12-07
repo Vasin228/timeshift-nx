@@ -11,13 +11,15 @@
 #include <rex/ui/overlay/achievements_overlay.h>
 #include <rex/ui/overlay/achievement_toast.h>
 
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <memory>
 #include <string>
 #include <string_view>
 #include <thread>
-#include <algorithm>
 
 #include <fmt/format.h>
 
@@ -54,6 +56,8 @@ REXCVAR_DEFINE_BOOL(switch_boost_clocks, false, "Switch",
                     "Override Switch stock clocks to 1785/768/1600 MHz via clkrst (false keeps authentic stock Docked/Handheld clocks)");
 
 namespace {
+
+std::atomic<bool> g_module_thread_done{false};
 
 #if defined(__SWITCH__)
 // Part 109/158/292: Query Switch CPU/GPU/EMC clocks and operation mode (Docked vs Handheld).
@@ -206,11 +210,6 @@ bool ReXApp::SetupPresentation() {
 
 #if defined(__SWITCH__)
   LogSwitchPerformanceConfig();
-  // Part 243: Inhibit screen dimming and auto-sleep so the console never sleeps
-  // during gameplay or autonomous testing.
-  appletSetAutoSleepDisabled(true);
-  appletSetMediaPlaybackState(true);
-  REXLOG_INFO("[applet] Auto-sleep and screen dimming permanently disabled");
 #endif
 
   config_.gpu_plugin = "xenos";
@@ -376,6 +375,7 @@ void ReXApp::LaunchModule() {
     OnPostLaunchModule(main_thread.get());
     main_thread->Resume();
 
+    g_module_thread_done.store(false, std::memory_order_release);
     module_thread_ = std::thread([this, main_thread = std::move(main_thread)]() mutable {
       main_thread->Wait(0, 0, 0, nullptr);
       OnGuestThreadExit(main_thread.get());
@@ -383,6 +383,7 @@ void ReXApp::LaunchModule() {
       if (!shutting_down_.load(std::memory_order_acquire)) {
         app_context().CallInUIThread([this]() { app_context().QuitFromUIThread(); });
       }
+      g_module_thread_done.store(true, std::memory_order_release);
     });
   });
 }
@@ -463,11 +464,32 @@ void ReXApp::OnRestored(ui::UIEvent& e) {
 }
 
 void ReXApp::OnDestroy() {
-  OnShutdown();
   shutting_down_.store(true, std::memory_order_release);
-  if (module_thread_.joinable()) {
-    module_thread_.join();
+  if (runtime_ && runtime_->kernel_state()) {
+    runtime_->kernel_state()->TerminateTitle();
   }
+  rex::FlushLogging();
+  std::fflush(stdout);
+  std::fflush(stderr);
+  if (module_thread_.joinable()) {
+#if defined(__SWITCH__)
+    for (int i = 0; i < 50 && !g_module_thread_done.load(std::memory_order_acquire); ++i) {
+      svcSleepThread(10'000'000ULL);
+    }
+#endif
+    if (g_module_thread_done.load(std::memory_order_acquire)) {
+      module_thread_.join();
+    } else {
+      module_thread_.detach();
+      rex::FlushLogging();
+      std::fflush(stdout);
+      std::fflush(stderr);
+#if defined(__SWITCH__)
+      svcExitProcess();
+#endif
+    }
+  }
+  OnShutdown();
   if (window_) {
     window_->RemoveInputListener(this);
     window_->RemoveListener(this);

@@ -14,6 +14,7 @@
 #include <string.h>
 
 #include <iostream>
+#include <mutex>
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -198,6 +199,7 @@ class PosixFileHandle : public FileHandle {
   bool Read(size_t file_offset, void* buffer, size_t buffer_length,
             size_t* out_bytes_read) override {
 #if defined(__SWITCH__)
+    std::lock_guard<std::mutex> lock(io_mutex_);
     off_t prev = lseek(handle_, static_cast<off_t>(file_offset), SEEK_SET);
     if (prev < 0) {
       *out_bytes_read = 0;
@@ -217,6 +219,7 @@ class PosixFileHandle : public FileHandle {
   bool Write(size_t file_offset, const void* buffer, size_t buffer_length,
              size_t* out_bytes_written) override {
 #if defined(__SWITCH__)
+    std::lock_guard<std::mutex> lock(io_mutex_);
     off_t prev = lseek(handle_, static_cast<off_t>(file_offset), SEEK_SET);
     if (prev < 0) {
       *out_bytes_written = 0;
@@ -234,9 +237,13 @@ class PosixFileHandle : public FileHandle {
     return true;
   }
   bool SetLength(size_t length) override { return ftruncate(handle_, length) >= 0 ? true : false; }
-  void Flush() override { fsync(handle_); }
+  void Flush() override { (void)fsync(handle_); }
+  bool FlushChecked() override { return fsync(handle_) == 0; }
 
  private:
+#if defined(__SWITCH__)
+  std::mutex io_mutex_;
+#endif
   int handle_ = -1;
 };
 
